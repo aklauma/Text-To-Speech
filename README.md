@@ -63,6 +63,7 @@ Settings are saved to `settings.json` next to the executable: channel, command p
 ## Credits
 - UI design and window resizing: [@PlYtK](https://github.com/PlYtK)
 - Per-language voices and packaging: [@aklauma](https://github.com/aklauma)
+- Original creator: [@NayLay0nyan](https://github.com/NayLay0nyan)
 
 ## License
 Copyright (C) 2026 aklauma
