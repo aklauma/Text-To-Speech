@@ -1,8 +1,9 @@
+import os
 import sys
 from datetime import datetime
 
-from PyQt5.QtCore import QLocale, Qt, pyqtSignal
-from PyQt5.QtGui import QColor, QPalette
+from PyQt5.QtCore import QEvent, QLocale, QSize, Qt, pyqtSignal
+from PyQt5.QtGui import QColor, QIcon, QPainter, QPalette, QPixmap
 from PyQt5.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QFileDialog, QFrame, QGridLayout,
     QHBoxLayout, QLabel, QLineEdit, QListWidget, QPlainTextEdit, QPushButton,
@@ -16,6 +17,8 @@ from tts import default_voice
 # 1. ТЕМАТИЗАЦИЯ И СИСТЕМНЫЙ АКЦЕНТ WINDOWS (DWM)
 # ===================================================================
 DEFAULT_ACCENT = "#D71920"
+_ACTIVE_ACCENT = DEFAULT_ACCENT
+_PIXMAP_CACHE = {}
 
 STYLE_QSS = """
 /* Global Settings */
@@ -43,7 +46,7 @@ QLabel {
     font-weight: bold;
 }
 
-#rewardsGlyph {
+#rewardsGlyph, #rewardsStatus {
     color: @ACCENT@;
     font-weight: bold;
 }
@@ -61,7 +64,7 @@ QLabel {
     font-weight: bold;
     color: #FFFFFF;
     letter-spacing: 1px;
-    padding-left: 8px;
+    padding-left: 2px;
 }
 
 #statusBadgeLive {
@@ -119,7 +122,6 @@ QLabel[class="CardHeader"], .CardHeader {
     color: #888888;
     letter-spacing: 1px;
     text-transform: uppercase;
-    margin-bottom: 6px;
 }
 
 /* Buttons */
@@ -185,10 +187,16 @@ QPushButton:disabled {
     color: #FFFFFF;
 }
 
+#startBtn[collapsed="true"], #stopBtn[collapsed="true"] {
+    padding: 8px 0px;
+    text-align: center;
+}
+
 #testBtn {
     background-color: #161616;
     border: 1px solid #3A3A3A;
     color: #CCCCCC;
+    padding: 7px 14px;
 }
 
 #testBtn:hover {
@@ -196,12 +204,24 @@ QPushButton:disabled {
     color: #FFFFFF;
 }
 
-/* Segmented Buttons */
+#navToggleBtn {
+    background-color: #141414;
+    border: 1px solid #2A2A2A;
+    padding: 7px 0px;
+    text-align: center;
+}
+
+#navToggleBtn:hover {
+    background-color: #222222;
+    border: 1px solid #666666;
+}
+
+/* Segmented & Sidebar Navigation Buttons */
 QPushButton.SegmentBtn {
     background-color: #101010;
     border: 1px solid #242424;
     color: #777777;
-    padding: 6px 14px;
+    padding: 8px 12px;
     font-size: 10px;
 }
 
@@ -215,6 +235,16 @@ QPushButton.SegmentBtn[active="true"] {
     border: 1px solid #FFFFFF;
     color: #000000;
     font-weight: bold;
+}
+
+QPushButton.SegmentBtn[nav="true"] {
+    text-align: left;
+    padding: 8px 12px;
+}
+
+QPushButton.SegmentBtn[nav="true"][collapsed="true"] {
+    text-align: center;
+    padding: 8px 0px;
 }
 
 /* Inputs & ComboBox */
@@ -433,8 +463,10 @@ def get_accent_hover(hex_color: str) -> str:
 
 
 def load_stylesheet_with_accent(accent_color: str = None) -> str:
+    global _ACTIVE_ACCENT
     if not accent_color:
         accent_color = get_system_accent_color()
+    _ACTIVE_ACCENT = accent_color
     hover_color = get_accent_hover(accent_color)
 
     qss = STYLE_QSS.replace('@ACCENT@', accent_color)
@@ -442,12 +474,149 @@ def load_stylesheet_with_accent(accent_color: str = None) -> str:
     return qss
 
 
+def _icon_path(name: str) -> str:
+    base = getattr(sys, '_MEIPASS', os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(base, 'assets', 'icons', f'{name}.png')
+
+
+def load_pixel_pixmap(name: str, color: str, size: int = 16) -> QPixmap:
+    app = QApplication.instance()
+    dpr = max(1, int(round(app.devicePixelRatio()))) if app else 1
+    key = (name, color.lower(), size, dpr)
+    cached = _PIXMAP_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    phys = size * dpr
+    path = _icon_path(name)
+    if not os.path.exists(path):
+        pm = QPixmap(phys, phys)
+        pm.fill(Qt.transparent)
+        pm.setDevicePixelRatio(dpr)
+        _PIXMAP_CACHE[key] = pm
+        return pm
+
+    src = QPixmap(path)
+    if src.width() != phys or src.height() != phys:
+        src = src.scaled(phys, phys, Qt.KeepAspectRatio, Qt.FastTransformation)
+
+    tinted = QPixmap(src.size())
+    tinted.fill(Qt.transparent)
+    painter = QPainter(tinted)
+    painter.drawPixmap(0, 0, src)
+    painter.setCompositionMode(QPainter.CompositionMode_SourceIn)
+    painter.fillRect(tinted.rect(), QColor(color))
+    painter.end()
+    tinted.setDevicePixelRatio(dpr)
+
+    _PIXMAP_CACHE[key] = tinted
+    return tinted
+
+
+def load_pixel_icon(name: str, color: str, size: int = 16) -> QIcon:
+    return QIcon(load_pixel_pixmap(name, color, size))
+
+
+class PixelIconButton(QPushButton):
+    """Кнопка с пиксельной иконкой, автоматически подстраивающей цвет под состояние и акцент."""
+
+    def __init__(self, icon_name: str, text: str = '', icon_size: int = 16,
+                 role: str = 'default', parent=None):
+        super().__init__(text, parent)
+        self._icon_name = icon_name
+        self._icon_size = icon_size
+        self._role = role
+        self._hovered = False
+        self._pressed = False
+        self.setIconSize(QSize(icon_size, icon_size))
+        self.refresh_icon()
+
+    def set_icon_name(self, icon_name: str):
+        if self._icon_name != icon_name:
+            self._icon_name = icon_name
+            self.refresh_icon()
+
+    def set_role(self, role: str):
+        if self._role != role:
+            self._role = role
+            self.refresh_icon()
+
+    def _resolve_color(self) -> str:
+        if not self.isEnabled():
+            return '#444444'
+        if self._role == 'window':
+            return '#FFFFFF' if (self._hovered or self._pressed) else '#AAAAAA'
+        if self._pressed:
+            return '#000000'
+        if self._role == 'segment':
+            if self.property('active') == 'true':
+                return '#000000'
+            return '#FFFFFF' if self._hovered else '#777777'
+        if self._role == 'start':
+            return '#FFFFFF'
+        if self._role == 'stop':
+            return '#FFFFFF' if self._hovered else _ACTIVE_ACCENT
+        if self._role == 'test':
+            return '#FFFFFF' if self._hovered else '#CCCCCC'
+        return '#FFFFFF'
+
+    def refresh_icon(self):
+        if not self._icon_name:
+            self.setIcon(QIcon())
+            return
+        self.setIcon(load_pixel_icon(self._icon_name, self._resolve_color(), self._icon_size))
+
+    def enterEvent(self, event):
+        self._hovered = True
+        self.refresh_icon()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hovered = False
+        self.refresh_icon()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self._pressed = True
+            self.refresh_icon()
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        self._pressed = False
+        self.refresh_icon()
+        super().mouseReleaseEvent(event)
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() in (QEvent.EnabledChange, QEvent.StyleChange):
+            self.refresh_icon()
+
+
+def _make_section_header(icon_name: str, text: str):
+    row = QHBoxLayout()
+    row.setContentsMargins(0, 0, 0, 4)
+    row.setSpacing(8)
+
+    icon_lbl = QLabel()
+    icon_lbl.setFixedSize(16, 16)
+    icon_lbl.setAlignment(Qt.AlignCenter)
+    icon_lbl.setPixmap(load_pixel_pixmap(icon_name, '#888888', 16))
+    row.addWidget(icon_lbl)
+
+    hdr_lbl = QLabel(text)
+    hdr_lbl.setProperty('class', 'CardHeader')
+    row.addWidget(hdr_lbl)
+    row.addStretch()
+    return row, hdr_lbl
+
+
 # ===================================================================
 # 2. МУЛЬТИЯЗЫЧНОСТЬ (SYSTEM / RU / EN)
 # ===================================================================
 TRANSLATIONS = {
     'ru': {
-        'title': ':: TWITCH TTS',
+        'title': 'TWITCH TTS',
         'offline': '( ○ ) ОФФЛАЙН',
         'live': '( ● ) В ЭФИРЕ',
         'tab_log': 'ЛОГ',
@@ -466,14 +635,15 @@ TRANSLATIONS = {
         'tts_prefix': 'СИМВОЛ КОМАНДЫ TTS:',
         'tts_prefix_placeholder': 'например: ! или #',
         'nav_settings': 'НАСТРОЙКИ',
-        'nav_toggle': '[ ← ]',
-        'nav_toggle_expand': '[ → ]',
-        'reward_refresh': '[ ЗАГРУЗИТЬ НАГРАДЫ КАНАЛА ]',
+        'nav_toggle': 'Свернуть меню',
+        'nav_toggle_expand': 'Развернуть меню',
+        'reward_refresh': 'ЗАГРУЗИТЬ НАГРАДЫ КАНАЛА',
         'reward_name': 'НАЗВАНИЕ',
         'reward_id': 'ID НАГРАДЫ',
         'reward_audio': 'АУДИОФАЙЛ',
         'reward_audio_placeholder': 'выберите звуковой файл',
-        'reward_remove': '[ УДАЛИТЬ ]',
+        'reward_audio_browse': 'Выбрать аудиофайл',
+        'reward_remove': 'УДАЛИТЬ',
         'reward_connected_hint': 'Список пользовательских наград загружается из Twitch.\nНужен токен владельца канала с channel:read:redemptions или channel:manage:redemptions.',
         'reward_list_loading': 'Загружаю награды канала...',
         'reward_list_loaded': 'Загружено наград: {count}',
@@ -484,16 +654,16 @@ TRANSLATIONS = {
         'audio_playback_error': 'Ошибка воспроизведения аудио: {error}',
         'voice_engine': 'ГОЛОС ОЗВУЧКИ:',
         'volume': 'ГРОМКОСТЬ:',
-        'test_voice': '[ ▶ ТЕСТ ЗВУКА ]',
-        'start_bot': '[ ▶ ЗАПУСТИТЬ ]',
-        'stop_bot': '[ ■ ОСТАНОВИТЬ ]',
+        'test_voice': 'ТЕСТ ЗВУКА',
+        'start_bot': 'ЗАПУСТИТЬ',
+        'stop_bot': 'ОСТАНОВИТЬ',
         'live_chat_log': '// ЖИВОЙ ЧАТ ТРАНСЛЯЦИИ',
         'auto_scroll': 'АВТОПРОКРУТКА',
-        'clear_log': '[ ОЧИСТИТЬ ЛОГ ]',
+        'clear_log': 'ОЧИСТИТЬ ЛОГ',
         'blacklist_title': '// ИГНОРИРУЕМЫЕ (ЧЁРНЫЙ СПИСОК)',
         'username_placeholder': 'никнейм',
-        'add_user': '[ + ДОБАВИТЬ ]',
-        'remove_selected': '[ - УДАЛИТЬ (DEL) ]',
+        'add_user': 'ДОБАВИТЬ',
+        'remove_selected': 'УДАЛИТЬ (DEL)',
         'rewards_title': '// БАЛЛЫ КАНАЛА TWITCH',
         'test_speech_log': 'Проверка TTS [{voice}, Громкость {vol}%]: "{text}"',
         'test_phrase': 'Проверка звука. Тестовое сообщение.',
@@ -507,7 +677,7 @@ TRANSLATIONS = {
         'voice_en': 'АНГЛИЙСКИЙ ГОЛОС:',
     },
     'en': {
-        'title': ':: TWITCH TTS',
+        'title': 'TWITCH TTS',
         'offline': '( ○ ) OFFLINE',
         'live': '( ● ) LIVE',
         'tab_log': 'LOG',
@@ -526,14 +696,15 @@ TRANSLATIONS = {
         'tts_prefix': 'TTS COMMAND PREFIX:',
         'tts_prefix_placeholder': 'for example: ! or #',
         'nav_settings': 'SETTINGS',
-        'nav_toggle': '[ ← ]',
-        'nav_toggle_expand': '[ → ]',
-        'reward_refresh': '[ LOAD CHANNEL REWARDS ]',
+        'nav_toggle': 'Collapse menu',
+        'nav_toggle_expand': 'Expand menu',
+        'reward_refresh': 'LOAD CHANNEL REWARDS',
         'reward_name': 'REWARD NAME',
         'reward_id': 'REWARD ID',
         'reward_audio': 'AUDIO FILE',
         'reward_audio_placeholder': 'choose an audio file',
-        'reward_remove': '[ REMOVE ]',
+        'reward_audio_browse': 'Choose audio file',
+        'reward_remove': 'REMOVE',
         'reward_connected_hint': 'Custom rewards are loaded from Twitch.\nRequires broadcaster token with channel:read:redemptions or channel:manage:redemptions.',
         'reward_list_loading': 'Loading channel rewards...',
         'reward_list_loaded': 'Rewards loaded: {count}',
@@ -544,16 +715,16 @@ TRANSLATIONS = {
         'audio_playback_error': 'Audio playback error: {error}',
         'voice_engine': 'VOICE ENGINE:',
         'volume': 'VOLUME:',
-        'test_voice': '[ ▶ TEST VOICE ]',
-        'start_bot': '[ ▶ START BOT ]',
-        'stop_bot': '[ ■ STOP BOT ]',
+        'test_voice': 'TEST VOICE',
+        'start_bot': 'START BOT',
+        'stop_bot': 'STOP BOT',
         'live_chat_log': '// LIVE CHAT LOG',
         'auto_scroll': 'AUTO-SCROLL',
-        'clear_log': '[ CLEAR LOG ]',
+        'clear_log': 'CLEAR LOG',
         'blacklist_title': '// IGNORED USERS (BLACKLIST)',
         'username_placeholder': 'username',
-        'add_user': '[ + ADD ]',
-        'remove_selected': '[ - REMOVE SELECTED (DEL) ]',
+        'add_user': 'ADD',
+        'remove_selected': 'REMOVE SELECTED (DEL)',
         'rewards_title': '// TWITCH CHANNEL POINTS',
         'test_speech_log': 'Testing TTS [{voice}, Vol {vol}%]: "{text}"',
         'test_phrase': 'Audio check. Speech synthesis system active.',
@@ -627,7 +798,13 @@ class AppTitleBar(QWidget):
 
         layout = QHBoxLayout(self)
         layout.setContentsMargins(12, 0, 8, 0)
-        layout.setSpacing(10)
+        layout.setSpacing(8)
+
+        self.logo_icon = QLabel()
+        self.logo_icon.setFixedSize(16, 16)
+        self.logo_icon.setAlignment(Qt.AlignCenter)
+        self.logo_icon.setPixmap(load_pixel_pixmap('wave', _ACTIVE_ACCENT, 16))
+        layout.addWidget(self.logo_icon)
 
         self.title_label = QLabel(t('title'))
         self.title_label.setObjectName('titleLabel')
@@ -639,19 +816,19 @@ class AppTitleBar(QWidget):
         self.status_badge.setObjectName('statusBadgeIdle')
         layout.addWidget(self.status_badge)
 
-        self.min_btn = QPushButton('—')
+        self.min_btn = PixelIconButton('win_min', '', icon_size=16, role='window')
         self.min_btn.setObjectName('winBtnMin')
         self.min_btn.setCursor(Qt.PointingHandCursor)
         self.min_btn.clicked.connect(self._minimize_window)
         layout.addWidget(self.min_btn)
 
-        self.max_btn = QPushButton('□')
+        self.max_btn = PixelIconButton('win_max', '', icon_size=16, role='window')
         self.max_btn.setObjectName('winBtnMax')
         self.max_btn.setCursor(Qt.PointingHandCursor)
         self.max_btn.clicked.connect(self._toggle_maximize)
         layout.addWidget(self.max_btn)
 
-        self.close_btn = QPushButton('✕')
+        self.close_btn = PixelIconButton('win_close', '', icon_size=16, role='window')
         self.close_btn.setObjectName('winBtnClose')
         self.close_btn.setCursor(Qt.PointingHandCursor)
         self.close_btn.clicked.connect(self._close_window)
@@ -683,10 +860,10 @@ class AppTitleBar(QWidget):
         if w:
             if w.isMaximized():
                 w.showNormal()
-                self.max_btn.setText('□')
+                self.max_btn.set_icon_name('win_max')
             else:
                 w.showMaximized()
-                self.max_btn.setText('❐')
+                self.max_btn.set_icon_name('win_restore')
 
     def mouseDoubleClickEvent(self, event):
         if event.button() == Qt.LeftButton:
@@ -733,39 +910,59 @@ class SidebarNavigation(QWidget):
         self.layout.setContentsMargins(8, 8, 8, 8)
         self.layout.setSpacing(6)
 
-        self.toggle_btn = QPushButton(t('nav_toggle'))
+        self.toggle_btn = PixelIconButton('sidebar_collapse', '', icon_size=16, role='default')
+        self.toggle_btn.setObjectName('navToggleBtn')
+        self.toggle_btn.setToolTip(t('nav_toggle'))
         self.toggle_btn.setCursor(Qt.PointingHandCursor)
         self.toggle_btn.clicked.connect(self.toggle)
         self.layout.addWidget(self.toggle_btn)
 
         self.items = [
-            ('[ S ]', 'nav_settings'),
-            ('[ L ]', 'tab_log'),
-            ('[ B ]', 'tab_blacklist'),
-            ('[ R ]', 'tab_rewards'),
+            ('settings', 'nav_settings'),
+            ('log', 'tab_log'),
+            ('blacklist', 'tab_blacklist'),
+            ('rewards', 'tab_rewards'),
         ]
-        for i, (glyph, label_key) in enumerate(self.items):
-            btn = QPushButton(f'{glyph}  {t(label_key)}')
+        for i, (icon_name, label_key) in enumerate(self.items):
+            btn = PixelIconButton(icon_name, f'  {t(label_key)}', icon_size=16, role='segment')
             btn.setProperty('class', 'SegmentBtn')
+            btn.setProperty('nav', 'true')
+            btn.setProperty('collapsed', 'false')
             btn.setProperty('active', 'true' if i == 0 else 'false')
+            btn.setToolTip(t(label_key))
             btn.setCursor(Qt.PointingHandCursor)
+            btn.refresh_icon()
             btn.clicked.connect(lambda _, idx=i: self.set_index(idx))
             self.layout.addWidget(btn)
-            self.buttons.append((btn, glyph, label_key))
+            self.buttons.append((btn, icon_name, label_key))
 
         self.layout.addStretch()
-        self.start_btn = QPushButton(t('start_bot'))
+        self.start_btn = PixelIconButton('play', f" {t('start_bot')}", icon_size=16, role='start')
         self.start_btn.setObjectName('startBtn')
+        self.start_btn.setProperty('collapsed', 'false')
+        self.start_btn.setToolTip(t('start_bot'))
         self.start_btn.setCursor(Qt.PointingHandCursor)
         self.layout.addWidget(self.start_btn)
-        self.setFixedWidth(190)
+        self.setFixedWidth(196)
+
+    def _refresh_button_layout(self):
+        collapsed_val = 'false' if self.expanded else 'true'
+        self.setFixedWidth(196 if self.expanded else 60)
+        self.toggle_btn.set_icon_name('sidebar_collapse' if self.expanded else 'sidebar_expand')
+        self.toggle_btn.setToolTip(t('nav_toggle') if self.expanded else t('nav_toggle_expand'))
+
+        for btn, _, label_key in self.buttons:
+            label = t(label_key)
+            btn.setText(f'  {label}' if self.expanded else '')
+            btn.setToolTip(label)
+            btn.setProperty('collapsed', collapsed_val)
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
+            btn.refresh_icon()
 
     def toggle(self):
         self.expanded = not self.expanded
-        self.setFixedWidth(190 if self.expanded else 64)
-        self.toggle_btn.setText(t('nav_toggle_expand') if not self.expanded else t('nav_toggle'))
-        for btn, glyph, label_key in self.buttons:
-            btn.setText(f'{glyph}  {t(label_key)}' if self.expanded else glyph)
+        self._refresh_button_layout()
         self.update_running_state(self.start_btn.objectName() == 'stopBtn')
 
     def set_index(self, index):
@@ -777,24 +974,24 @@ class SidebarNavigation(QWidget):
             btn.setProperty('active', 'true' if active else 'false')
             btn.style().unpolish(btn)
             btn.style().polish(btn)
+            btn.refresh_icon()
         self.tab_changed.emit(index)
 
     def update_texts(self, is_running=False):
-        self.toggle_btn.setText(
-            t('nav_toggle_expand') if not self.expanded else t('nav_toggle')
-        )
-        for btn, glyph, label_key in self.buttons:
-            btn.setText(f'{glyph}  {t(label_key)}' if self.expanded else glyph)
+        self._refresh_button_layout()
         self.update_running_state(is_running)
 
     def update_running_state(self, is_running):
-        if self.expanded:
-            self.start_btn.setText(t('stop_bot') if is_running else t('start_bot'))
-        else:
-            self.start_btn.setText('[ ■ ]' if is_running else '[ ▶ ]')
+        label = t('stop_bot') if is_running else t('start_bot')
+        self.start_btn.setText(f' {label}' if self.expanded else '')
+        self.start_btn.setToolTip(label)
+        self.start_btn.setProperty('collapsed', 'false' if self.expanded else 'true')
         self.start_btn.setObjectName('stopBtn' if is_running else 'startBtn')
+        self.start_btn.set_icon_name('stop' if is_running else 'play')
+        self.start_btn.set_role('stop' if is_running else 'start')
         self.start_btn.style().unpolish(self.start_btn)
         self.start_btn.style().polish(self.start_btn)
+        self.start_btn.refresh_icon()
 
 
 class SegmentedSwitch(QWidget):
@@ -854,11 +1051,10 @@ class ControlsPanel(QWidget):
         content.setAttribute(Qt.WA_StyledBackground, True)
         layout = QVBoxLayout(content)
         layout.setContentsMargins(14, 14, 14, 14)
-        layout.setSpacing(8)
+        layout.setSpacing(6)
 
-        self.hdr = QLabel(t('config_controls'))
-        self.hdr.setProperty('class', 'CardHeader')
-        layout.addWidget(self.hdr)
+        hdr_row, self.hdr = _make_section_header('settings', t('config_controls'))
+        layout.addLayout(hdr_row)
 
         self.lang_lbl = QLabel(t('language'))
         layout.addWidget(self.lang_lbl)
@@ -937,7 +1133,7 @@ class ControlsPanel(QWidget):
         scroll.setWidget(content)
         root_layout.addWidget(scroll, stretch=1)
 
-        self.test_btn = QPushButton(t('test_voice'))
+        self.test_btn = PixelIconButton('speaker', f" {t('test_voice')}", icon_size=16, role='test')
         self.test_btn.setObjectName('testBtn')
         self.test_btn.setCursor(Qt.PointingHandCursor)
         test_footer = QWidget()
@@ -980,7 +1176,7 @@ class ControlsPanel(QWidget):
         self.voice_ru_lbl.setText(t('voice_ru'))
         self.voice_en_lbl.setText(t('voice_en'))
         self.vol_lbl.setText(t('volume'))
-        self.test_btn.setText(t('test_voice'))
+        self.test_btn.setText(f" {t('test_voice')}")
 
 
 class LogPanel(QWidget):
@@ -994,6 +1190,13 @@ class LogPanel(QWidget):
         layout.setSpacing(10)
 
         top_layout = QHBoxLayout()
+        top_layout.setSpacing(8)
+        hdr_icon = QLabel()
+        hdr_icon.setFixedSize(16, 16)
+        hdr_icon.setAlignment(Qt.AlignCenter)
+        hdr_icon.setPixmap(load_pixel_pixmap('log', '#888888', 16))
+        top_layout.addWidget(hdr_icon)
+
         self.hdr = QLabel(t('live_chat_log'))
         self.hdr.setProperty('class', 'CardHeader')
         top_layout.addWidget(self.hdr)
@@ -1003,7 +1206,7 @@ class LogPanel(QWidget):
         self.auto_scroll_check.setChecked(True)
         top_layout.addWidget(self.auto_scroll_check)
 
-        self.clear_btn = QPushButton(t('clear_log'))
+        self.clear_btn = PixelIconButton('trash', f" {t('clear_log')}", icon_size=16, role='default')
         self.clear_btn.setCursor(Qt.PointingHandCursor)
         self.clear_btn.clicked.connect(self.clear_log)
         top_layout.addWidget(self.clear_btn)
@@ -1027,7 +1230,7 @@ class LogPanel(QWidget):
     def update_texts(self):
         self.hdr.setText(t('live_chat_log'))
         self.auto_scroll_check.setText(t('auto_scroll'))
-        self.clear_btn.setText(t('clear_log'))
+        self.clear_btn.setText(f" {t('clear_log')}")
 
 
 class BlacklistListWidget(QListWidget):
@@ -1051,9 +1254,8 @@ class BlacklistPanel(QWidget):
         layout.setContentsMargins(14, 14, 14, 14)
         layout.setSpacing(10)
 
-        self.hdr = QLabel(t('blacklist_title'))
-        self.hdr.setProperty('class', 'CardHeader')
-        layout.addWidget(self.hdr)
+        hdr_row, self.hdr = _make_section_header('blacklist', t('blacklist_title'))
+        layout.addLayout(hdr_row)
 
         add_layout = QHBoxLayout()
         add_layout.setSpacing(6)
@@ -1062,7 +1264,7 @@ class BlacklistPanel(QWidget):
         self.user_edit.setPlaceholderText(t('username_placeholder'))
         add_layout.addWidget(self.user_edit)
 
-        self.add_btn = QPushButton(t('add_user'))
+        self.add_btn = PixelIconButton('plus', f" {t('add_user')}", icon_size=16, role='default')
         self.add_btn.setCursor(Qt.PointingHandCursor)
         add_layout.addWidget(self.add_btn)
 
@@ -1071,15 +1273,15 @@ class BlacklistPanel(QWidget):
         self.users_list = BlacklistListWidget()
         layout.addWidget(self.users_list)
 
-        self.remove_btn = QPushButton(t('remove_selected'))
+        self.remove_btn = PixelIconButton('trash', f" {t('remove_selected')}", icon_size=16, role='default')
         self.remove_btn.setCursor(Qt.PointingHandCursor)
         layout.addWidget(self.remove_btn)
 
     def update_texts(self):
         self.hdr.setText(t('blacklist_title'))
         self.user_edit.setPlaceholderText(t('username_placeholder'))
-        self.add_btn.setText(t('add_user'))
-        self.remove_btn.setText(t('remove_selected'))
+        self.add_btn.setText(f" {t('add_user')}")
+        self.remove_btn.setText(f" {t('remove_selected')}")
 
 
 class RewardConfigRow(QFrame):
@@ -1111,12 +1313,15 @@ class RewardConfigRow(QFrame):
         self.audio_edit = QLineEdit(str(data.get('audio', '')))
         self.audio_edit.setPlaceholderText(t('reward_audio_placeholder'))
         audio_layout.addWidget(self.audio_edit, 1)
-        self.browse_btn = QPushButton('...')
-        self.browse_btn.setFixedWidth(40)
+        self.browse_btn = PixelIconButton('folder', '', icon_size=16, role='default')
+        self.browse_btn.setFixedWidth(36)
+        self.browse_btn.setToolTip(t('reward_audio_browse'))
+        self.browse_btn.setCursor(Qt.PointingHandCursor)
         self.browse_btn.clicked.connect(self.browse_audio)
         audio_layout.addWidget(self.browse_btn)
         layout.addLayout(audio_layout, 2, 1)
-        self.remove_btn = QPushButton(t('reward_remove'))
+        self.remove_btn = PixelIconButton('trash', f" {t('reward_remove')}", icon_size=16, role='default')
+        self.remove_btn.setCursor(Qt.PointingHandCursor)
         layout.addWidget(self.remove_btn, 3, 1)
 
     def browse_audio(self):
@@ -1140,7 +1345,8 @@ class RewardConfigRow(QFrame):
         self.name_lbl.setText(t('reward_name'))
         self.id_lbl.setText(t('reward_id'))
         self.audio_lbl.setText(t('reward_audio'))
-        self.remove_btn.setText(t('reward_remove'))
+        self.browse_btn.setToolTip(t('reward_audio_browse'))
+        self.remove_btn.setText(f" {t('reward_remove')}")
         self.audio_edit.setPlaceholderText(t('reward_audio_placeholder'))
 
 
@@ -1155,21 +1361,21 @@ class RewardsPanel(QWidget):
         layout.setContentsMargins(14, 14, 14, 14)
         layout.setSpacing(8)
 
-        self.title = QLabel(t('rewards_title'))
-        self.title.setProperty('class', 'CardHeader')
-        layout.addWidget(self.title)
+        hdr_row, self.title = _make_section_header('rewards', t('rewards_title'))
+        layout.addLayout(hdr_row)
 
         self.desc = QLabel(t('reward_connected_hint'))
         self.desc.setWordWrap(True)
         self.desc.setStyleSheet('color: #666666; font-size: 10px; line-height: 1.6;')
         layout.addWidget(self.desc)
 
-        self.refresh_btn = QPushButton(t('reward_refresh'))
+        self.refresh_btn = PixelIconButton('refresh', f" {t('reward_refresh')}", icon_size=16, role='default')
+        self.refresh_btn.setCursor(Qt.PointingHandCursor)
         self.refresh_btn.clicked.connect(lambda: self.refresh_requested.emit())
         layout.addWidget(self.refresh_btn)
 
         self.status = QLabel('')
-        self.status.setStyleSheet('color: @ACCENT@;')
+        self.status.setObjectName('rewardsStatus')
         layout.addWidget(self.status)
 
         self.scroll = QScrollArea()
@@ -1228,6 +1434,6 @@ class RewardsPanel(QWidget):
     def update_texts(self):
         self.title.setText(t('rewards_title'))
         self.desc.setText(t('reward_connected_hint'))
-        self.refresh_btn.setText(t('reward_refresh'))
+        self.refresh_btn.setText(f" {t('reward_refresh')}")
         for row in self.rows:
             row.update_texts()
