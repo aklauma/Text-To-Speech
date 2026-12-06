@@ -40,6 +40,44 @@ def split_by_script(text):
     return segs
 
 
+def filter_blocked_words(text: str, blocked_words) -> str:
+    """Вырезает запрещённые слова из сообщения, оставляя остальной текст для озвучки."""
+    if not text or not blocked_words:
+        return text
+
+    terms = sorted(
+        {str(w).strip() for w in list(blocked_words) if str(w).strip()},
+        key=len,
+        reverse=True,
+    )
+    if not terms:
+        return text
+
+    parts = []
+    for term in terms:
+        escaped = re.escape(term)
+        left = r'(?<!\w)' if re.match(r'\w', term[0]) else ''
+        right = r'(?!\w)' if re.match(r'\w', term[-1]) else ''
+        parts.append(f'{left}{escaped}{right}')
+
+    pattern = re.compile('|'.join(parts), re.IGNORECASE)
+    cleaned = pattern.sub('', text)
+    if cleaned == text:
+        return text
+
+    cleaned = re.sub(r'[ \t]{2,}', ' ', cleaned)
+    cleaned = re.sub(r'\s+([,.!?;:…])', r'\1', cleaned)
+    cleaned = re.sub(r'([,;:])(?:\s*[,;:])+', r'\1', cleaned)
+    cleaned = re.sub(r'[,;:]\s*([.!?…])', r'\1', cleaned)
+    cleaned = re.sub(r'^\s*[,;:]+\s*', '', cleaned)
+    cleaned = re.sub(r'[,;:]\s*$', '', cleaned)
+    cleaned = cleaned.strip()
+
+    if not re.search(r'[A-Za-zА-Яа-яЁё0-9]', cleaned):
+        return ''
+    return cleaned
+
+
 def voice_lang_id(v):
     try:
         return int(v.GetAttribute('Language').split(';')[0], 16) & 0x3FF

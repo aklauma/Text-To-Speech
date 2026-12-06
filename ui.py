@@ -7,7 +7,7 @@ from PyQt5.QtGui import QColor, QIcon, QPainter, QPalette, QPixmap
 from PyQt5.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QFileDialog, QFrame, QGridLayout,
     QHBoxLayout, QLabel, QLineEdit, QListWidget, QPlainTextEdit, QPushButton,
-    QScrollArea, QSlider, QVBoxLayout, QWidget,
+    QScrollArea, QSlider, QStackedWidget, QVBoxLayout, QWidget,
 )
 
 from tts import default_voice
@@ -49,6 +49,15 @@ QLabel {
 #rewardsGlyph, #rewardsStatus {
     color: @ACCENT@;
     font-weight: bold;
+}
+
+QWidget[class="TransparentPage"] {
+    background-color: transparent;
+}
+
+QLabel[class="MutedHint"] {
+    color: #666666;
+    font-size: 10px;
 }
 
 /* Title Bar */
@@ -660,8 +669,13 @@ TRANSLATIONS = {
         'live_chat_log': '// ЖИВОЙ ЧАТ ТРАНСЛЯЦИИ',
         'auto_scroll': 'АВТОПРОКРУТКА',
         'clear_log': 'ОЧИСТИТЬ ЛОГ',
-        'blacklist_title': '// ИГНОРИРУЕМЫЕ (ЧЁРНЫЙ СПИСОК)',
+        'blacklist_title': '// ЧЁРНЫЙ СПИСОК',
+        'blacklist_tab_users': 'ПОЛЬЗОВАТЕЛИ',
+        'blacklist_tab_words': 'СЛОВА',
+        'blacklist_users_hint': 'Сообщения этих юзеров полностью игнорируются',
+        'blacklist_words_hint': 'Эти слова пропускаются, остальной текст озвучивается',
         'username_placeholder': 'никнейм',
+        'word_placeholder': 'слово или фраза',
         'add_user': 'ДОБАВИТЬ',
         'remove_selected': 'УДАЛИТЬ (DEL)',
         'rewards_title': '// БАЛЛЫ КАНАЛА TWITCH',
@@ -673,6 +687,8 @@ TRANSLATIONS = {
         'error_credentials': 'Ошибка: введите OAuth токен и имя канала',
         'added_blacklist': 'Добавлен в чёрный список: {name}',
         'removed_blacklist': 'Удалён из чёрного списка: {name}',
+        'added_word_blacklist': 'Слово добавлено в чёрный список: {word}',
+        'removed_word_blacklist': 'Слово удалено из чёрного списка: {word}',
         'voice_ru': 'РУССКИЙ ГОЛОС:',
         'voice_en': 'АНГЛИЙСКИЙ ГОЛОС:',
     },
@@ -721,8 +737,13 @@ TRANSLATIONS = {
         'live_chat_log': '// LIVE CHAT LOG',
         'auto_scroll': 'AUTO-SCROLL',
         'clear_log': 'CLEAR LOG',
-        'blacklist_title': '// IGNORED USERS (BLACKLIST)',
+        'blacklist_title': '// BLACKLIST',
+        'blacklist_tab_users': 'USERS',
+        'blacklist_tab_words': 'WORDS',
+        'blacklist_users_hint': 'Messages from these users are completely ignored',
+        'blacklist_words_hint': 'Listed words are skipped; the rest of the message is read',
         'username_placeholder': 'username',
+        'word_placeholder': 'word or phrase',
         'add_user': 'ADD',
         'remove_selected': 'REMOVE SELECTED (DEL)',
         'rewards_title': '// TWITCH CHANNEL POINTS',
@@ -734,6 +755,8 @@ TRANSLATIONS = {
         'error_credentials': 'Error: Enter OAuth token and Channel name',
         'added_blacklist': 'Added to blacklist: {name}',
         'removed_blacklist': 'Removed from blacklist: {name}',
+        'added_word_blacklist': 'Added blocked word: {word}',
+        'removed_word_blacklist': 'Removed blocked word: {word}',
         'voice_ru': 'RUSSIAN VOICE:',
         'voice_en': 'ENGLISH VOICE:',
     }
@@ -999,18 +1022,25 @@ class SegmentedSwitch(QWidget):
 
     def __init__(self, tabs, parent=None):
         super().__init__(parent)
+        self.setProperty('class', 'TransparentPage')
         self.buttons = []
         self.current_index = 0
 
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(4)
+        layout.setSpacing(6)
 
-        for i, text in enumerate(tabs):
-            btn = QPushButton(text)
+        for i, item in enumerate(tabs):
+            if isinstance(item, tuple):
+                icon_name, text = item
+                btn = PixelIconButton(icon_name, f' {text}', icon_size=16, role='segment')
+            else:
+                btn = QPushButton(item)
             btn.setProperty('class', 'SegmentBtn')
             btn.setCursor(Qt.PointingHandCursor)
             btn.setProperty('active', 'true' if i == 0 else 'false')
+            if isinstance(btn, PixelIconButton):
+                btn.refresh_icon()
             btn.clicked.connect(lambda _, idx=i: self.set_index(idx))
             layout.addWidget(btn)
             self.buttons.append(btn)
@@ -1024,12 +1054,19 @@ class SegmentedSwitch(QWidget):
             btn.setProperty('active', 'true' if is_active else 'false')
             btn.style().unpolish(btn)
             btn.style().polish(btn)
+            if isinstance(btn, PixelIconButton):
+                btn.refresh_icon()
         self.tab_changed.emit(index)
 
     def update_texts(self, tabs):
-        for i, text in enumerate(tabs):
+        for i, item in enumerate(tabs):
             if i < len(self.buttons):
-                self.buttons[i].setText(text)
+                btn = self.buttons[i]
+                if isinstance(item, tuple):
+                    _, text = item
+                    btn.setText(f' {text}')
+                else:
+                    btn.setText(item)
 
 
 class ControlsPanel(QWidget):
@@ -1257,6 +1294,27 @@ class BlacklistPanel(QWidget):
         hdr_row, self.hdr = _make_section_header('blacklist', t('blacklist_title'))
         layout.addLayout(hdr_row)
 
+        self.mode_switch = SegmentedSwitch([
+            ('blacklist', t('blacklist_tab_users')),
+            ('word_filter', t('blacklist_tab_words')),
+        ], self)
+        layout.addWidget(self.mode_switch)
+
+        self.pages = QStackedWidget(self)
+        self.pages.setProperty('class', 'TransparentPage')
+
+        # --- Вкладка 0: Пользователи ---
+        users_page = QWidget()
+        users_page.setProperty('class', 'TransparentPage')
+        users_layout = QVBoxLayout(users_page)
+        users_layout.setContentsMargins(0, 2, 0, 0)
+        users_layout.setSpacing(8)
+
+        self.users_hint = QLabel(t('blacklist_users_hint'))
+        self.users_hint.setProperty('class', 'MutedHint')
+        self.users_hint.setWordWrap(True)
+        users_layout.addWidget(self.users_hint)
+
         add_layout = QHBoxLayout()
         add_layout.setSpacing(6)
 
@@ -1268,20 +1326,69 @@ class BlacklistPanel(QWidget):
         self.add_btn.setCursor(Qt.PointingHandCursor)
         add_layout.addWidget(self.add_btn)
 
-        layout.addLayout(add_layout)
+        users_layout.addLayout(add_layout)
 
         self.users_list = BlacklistListWidget()
-        layout.addWidget(self.users_list)
+        users_layout.addWidget(self.users_list, 1)
 
         self.remove_btn = PixelIconButton('trash', f" {t('remove_selected')}", icon_size=16, role='default')
         self.remove_btn.setCursor(Qt.PointingHandCursor)
-        layout.addWidget(self.remove_btn)
+        users_layout.addWidget(self.remove_btn)
+
+        self.pages.addWidget(users_page)
+
+        # --- Вкладка 1: Слова ---
+        words_page = QWidget()
+        words_page.setProperty('class', 'TransparentPage')
+        words_layout = QVBoxLayout(words_page)
+        words_layout.setContentsMargins(0, 2, 0, 0)
+        words_layout.setSpacing(8)
+
+        self.words_hint = QLabel(t('blacklist_words_hint'))
+        self.words_hint.setProperty('class', 'MutedHint')
+        self.words_hint.setWordWrap(True)
+        words_layout.addWidget(self.words_hint)
+
+        add_word_layout = QHBoxLayout()
+        add_word_layout.setSpacing(6)
+
+        self.word_edit = QLineEdit()
+        self.word_edit.setPlaceholderText(t('word_placeholder'))
+        add_word_layout.addWidget(self.word_edit)
+
+        self.add_word_btn = PixelIconButton('plus', f" {t('add_user')}", icon_size=16, role='default')
+        self.add_word_btn.setCursor(Qt.PointingHandCursor)
+        add_word_layout.addWidget(self.add_word_btn)
+
+        words_layout.addLayout(add_word_layout)
+
+        self.words_list = BlacklistListWidget()
+        words_layout.addWidget(self.words_list, 1)
+
+        self.remove_word_btn = PixelIconButton('trash', f" {t('remove_selected')}", icon_size=16, role='default')
+        self.remove_word_btn.setCursor(Qt.PointingHandCursor)
+        words_layout.addWidget(self.remove_word_btn)
+
+        self.pages.addWidget(words_page)
+        layout.addWidget(self.pages, 1)
+
+        self.mode_switch.tab_changed.connect(self.pages.setCurrentIndex)
 
     def update_texts(self):
         self.hdr.setText(t('blacklist_title'))
+        self.mode_switch.update_texts([
+            ('blacklist', t('blacklist_tab_users')),
+            ('word_filter', t('blacklist_tab_words')),
+        ])
+        self.users_hint.setText(t('blacklist_users_hint'))
         self.user_edit.setPlaceholderText(t('username_placeholder'))
         self.add_btn.setText(f" {t('add_user')}")
         self.remove_btn.setText(f" {t('remove_selected')}")
+
+        self.words_hint.setText(t('blacklist_words_hint'))
+        self.word_edit.setPlaceholderText(t('word_placeholder'))
+        self.add_word_btn.setText(f" {t('add_user')}")
+        self.remove_word_btn.setText(f" {t('remove_selected')}")
 
 
 class RewardConfigRow(QFrame):

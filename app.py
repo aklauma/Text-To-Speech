@@ -20,7 +20,7 @@ from PyQt5.QtWidgets import (
 )
 from twitchio.ext import commands
 
-from tts import get_tts_engine, list_voices, list_voices_by_lang
+from tts import filter_blocked_words, get_tts_engine, list_voices, list_voices_by_lang
 from ui import (
     AppTitleBar, BlacklistPanel, ControlsPanel, LogPanel, RewardsPanel,
     SidebarNavigation, TRANSLATIONS, load_stylesheet_with_accent, set_language, t,
@@ -327,12 +327,13 @@ class ChannelPointsEventSub(QObject):
 # ===================================================================
 class TwitchBot(commands.Bot):
     def __init__(self, token, channel, loop, on_log, on_text, blacklist,
-                 prefix='!'):
+                 prefix='!', word_blacklist=None):
         super().__init__(token=token, prefix='!!!',
                          initial_channels=[channel], loop=loop)
         self.on_log = on_log
         self.on_text = on_text
         self.blacklist = blacklist
+        self.word_blacklist = word_blacklist if word_blacklist is not None else set()
         self.prefix = normalize_prefix(prefix)
 
     async def event_ready(self):
@@ -354,20 +355,24 @@ class TwitchBot(commands.Bot):
             text = content[len(self.prefix):]
 
         if text and text.strip():
-            self.on_log(f'{message.author.name}: {text}')
-            self.on_text(text)
+            filtered = filter_blocked_words(text, self.word_blacklist)
+            if filtered:
+                self.on_log(f'{message.author.name}: {filtered}')
+                self.on_text(filtered)
 
 
 class BotThread(QThread):
     log = pyqtSignal(str)
     stopped = pyqtSignal()
 
-    def __init__(self, token, channel, tts, blacklist, prefix='!'):
+    def __init__(self, token, channel, tts, blacklist, prefix='!',
+                 word_blacklist=None):
         super().__init__()
         self.token = token.replace('oauth:', '').strip()
         self.channel = channel.strip().lstrip('#')
         self.tts = tts
         self.blacklist = blacklist
+        self.word_blacklist = word_blacklist if word_blacklist is not None else set()
         self.prefix = normalize_prefix(prefix)
         self.loop = None
         self.bot = None
@@ -378,7 +383,7 @@ class BotThread(QThread):
         try:
             self.bot = TwitchBot(self.token, self.channel, self.loop,
                              self.log.emit, self.tts.speak, self.blacklist,
-                             self.prefix)
+                             self.prefix, self.word_blacklist)
             self.loop.run_until_complete(self.bot.start())
         except Exception as e:
             self.log.emit(f'Error: {e}')
@@ -416,6 +421,7 @@ class Window(QMainWindow):
         self.tts = get_tts_engine()
         self.thread = None
         self.blacklist = set()
+        self.word_blacklist = set()
         self.reward_players = {}
         self._latest_rewards_request = 0
 
@@ -495,7 +501,17 @@ class Window(QMainWindow):
         self.blacklist_panel.users_list.delete_pressed.connect(self.remove_blacklist)
 
         self.del_shortcut = QShortcut(QKeySequence(Qt.Key_Delete), self.blacklist_panel.users_list)
+        self.del_shortcut.setContext(Qt.WidgetShortcut)
         self.del_shortcut.activated.connect(self.remove_blacklist)
+
+        self.blacklist_panel.add_word_btn.clicked.connect(self.add_word_blacklist)
+        self.blacklist_panel.word_edit.returnPressed.connect(self.add_word_blacklist)
+        self.blacklist_panel.remove_word_btn.clicked.connect(self.remove_word_blacklist)
+        self.blacklist_panel.words_list.delete_pressed.connect(self.remove_word_blacklist)
+
+        self.del_word_shortcut = QShortcut(QKeySequence(Qt.Key_Delete), self.blacklist_panel.words_list)
+        self.del_word_shortcut.setContext(Qt.WidgetShortcut)
+        self.del_word_shortcut.activated.connect(self.remove_word_blacklist)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -682,11 +698,11 @@ class Window(QMainWindow):
         self.log_panel.append_message(text)
 
     def add_blacklist(self):
-        name = self.blacklist_panel.user_edit.text().strip().lower()
-        if not name:
+        name = self.blacklist_panel.user_edit.text().strip().lstrip('@').lower()
+        self.blacklist_panel.user_edit.clear()
+        if not name or name in self.blacklist:
             return
         self.blacklist.add(name)
-        self.blacklist_panel.user_edit.clear()
         self.refresh_blacklist()
         self.append_log(t('added_blacklist', name=name))
 
@@ -701,6 +717,27 @@ class Window(QMainWindow):
         self.blacklist_panel.users_list.clear()
         for name in sorted(self.blacklist):
             self.blacklist_panel.users_list.addItem(name)
+
+    def add_word_blacklist(self):
+        word = self.blacklist_panel.word_edit.text().strip().lower()
+        self.blacklist_panel.word_edit.clear()
+        if not word or word in self.word_blacklist:
+            return
+        self.word_blacklist.add(word)
+        self.refresh_word_blacklist()
+        self.append_log(t('added_word_blacklist', word=word))
+
+    def remove_word_blacklist(self):
+        for item in self.blacklist_panel.words_list.selectedItems():
+            word = item.text().lower()
+            self.word_blacklist.discard(word)
+            self.append_log(t('removed_word_blacklist', word=word))
+        self.refresh_word_blacklist()
+
+    def refresh_word_blacklist(self):
+        self.blacklist_panel.words_list.clear()
+        for word in sorted(self.word_blacklist):
+            self.blacklist_panel.words_list.addItem(word)
 
     def toggle_bot(self):
         if self.thread and self.thread.isRunning():
@@ -721,6 +758,7 @@ class Window(QMainWindow):
                 self.tts,
                 self.blacklist,
                 self.controls_panel.prefix_edit.text(),
+                self.word_blacklist,
             )
             self.thread.log.connect(self.append_log)
             self.thread.stopped.connect(self.on_bot_stopped)
@@ -792,6 +830,13 @@ class Window(QMainWindow):
         self.blacklist.update(str(n).lower() for n in s.get('blacklist', []))
         self.refresh_blacklist()
 
+        self.word_blacklist.update(
+            str(w).strip().lower()
+            for w in s.get('word_blacklist', [])
+            if str(w).strip()
+        )
+        self.refresh_word_blacklist()
+
     def closeEvent(self, event):
         s = {
             'channel': self.controls_panel.channel_edit.text(),
@@ -802,6 +847,7 @@ class Window(QMainWindow):
             'token': (self.controls_panel.token_edit.text()
                       if self.controls_panel.remember_check.isChecked() else ''),
             'blacklist': sorted(self.blacklist),
+            'word_blacklist': sorted(self.word_blacklist),
             'language': self.controls_panel.lang_box.currentData() or 'auto',
             'rewards': self.rewards_panel.reward_configs(),
         }
