@@ -4,8 +4,9 @@ from datetime import datetime
 from PyQt5.QtCore import QLocale, Qt, pyqtSignal
 from PyQt5.QtGui import QColor, QPalette
 from PyQt5.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QHBoxLayout, QLabel, QLineEdit,
-    QListWidget, QPlainTextEdit, QPushButton, QSlider, QVBoxLayout, QWidget,
+    QApplication, QCheckBox, QComboBox, QFileDialog, QFrame, QGridLayout,
+    QHBoxLayout, QLabel, QLineEdit, QListWidget, QPlainTextEdit, QPushButton,
+    QScrollArea, QSlider, QVBoxLayout, QWidget,
 )
 
 from tts import default_voice
@@ -462,6 +463,25 @@ TRANSLATIONS = {
         'remember_token': 'ЗАПОМНИТЬ ТОКЕН',
         'twitch_channel': 'КАНАЛ TWITCH:',
         'channel_placeholder': 'имя_канала',
+        'tts_prefix': 'СИМВОЛ КОМАНДЫ TTS:',
+        'tts_prefix_placeholder': 'например: ! или #',
+        'nav_settings': 'НАСТРОЙКИ',
+        'nav_toggle': '[ ← ]',
+        'nav_toggle_expand': '[ → ]',
+        'reward_refresh': '[ ЗАГРУЗИТЬ НАГРАДЫ КАНАЛА ]',
+        'reward_name': 'НАЗВАНИЕ',
+        'reward_id': 'ID НАГРАДЫ',
+        'reward_audio': 'АУДИОФАЙЛ',
+        'reward_audio_placeholder': 'выберите звуковой файл',
+        'reward_remove': '[ УДАЛИТЬ ]',
+        'reward_connected_hint': 'Список пользовательских наград загружается из Twitch.\nНужен токен владельца канала с channel:read:redemptions или channel:manage:redemptions.',
+        'reward_list_loading': 'Загружаю награды канала...',
+        'reward_list_loaded': 'Загружено наград: {count}',
+        'reward_list_empty': 'На канале нет пользовательских наград.',
+        'reward_list_error': 'Не удалось загрузить награды: {error}',
+        'reward_redeemed_log': 'Выкуп награды «{title}» пользователем {user}',
+        'audio_not_found': 'Аудиофайл не найден: {path}',
+        'audio_playback_error': 'Ошибка воспроизведения аудио: {error}',
         'voice_engine': 'ГОЛОС ОЗВУЧКИ:',
         'volume': 'ГРОМКОСТЬ:',
         'test_voice': '[ ▶ ТЕСТ ЗВУКА ]',
@@ -475,7 +495,6 @@ TRANSLATIONS = {
         'add_user': '[ + ДОБАВИТЬ ]',
         'remove_selected': '[ - УДАЛИТЬ (DEL) ]',
         'rewards_title': '// БАЛЛЫ КАНАЛА TWITCH',
-        'rewards_desc': 'ИНТЕГРАЦИЯ ЧЕРЕЗ TWITCH EVENTSUB / PUBSUB\nАВТО-ЧТЕНИЕ НАГРАД ПО НАЗВАНИЮ И ID\n\nСТАТУС: [ В РАЗРАБОТКЕ ]',
         'test_speech_log': 'Проверка TTS [{voice}, Громкость {vol}%]: "{text}"',
         'test_phrase': 'Проверка звука. Тестовое сообщение.',
         'connected_as': 'Подключено как {nick}',
@@ -504,6 +523,25 @@ TRANSLATIONS = {
         'remember_token': 'REMEMBER TOKEN',
         'twitch_channel': 'TWITCH CHANNEL:',
         'channel_placeholder': 'channel_name',
+        'tts_prefix': 'TTS COMMAND PREFIX:',
+        'tts_prefix_placeholder': 'for example: ! or #',
+        'nav_settings': 'SETTINGS',
+        'nav_toggle': '[ ← ]',
+        'nav_toggle_expand': '[ → ]',
+        'reward_refresh': '[ LOAD CHANNEL REWARDS ]',
+        'reward_name': 'REWARD NAME',
+        'reward_id': 'REWARD ID',
+        'reward_audio': 'AUDIO FILE',
+        'reward_audio_placeholder': 'choose an audio file',
+        'reward_remove': '[ REMOVE ]',
+        'reward_connected_hint': 'Custom rewards are loaded from Twitch.\nRequires broadcaster token with channel:read:redemptions or channel:manage:redemptions.',
+        'reward_list_loading': 'Loading channel rewards...',
+        'reward_list_loaded': 'Rewards loaded: {count}',
+        'reward_list_empty': 'This channel has no custom rewards.',
+        'reward_list_error': 'Could not load rewards: {error}',
+        'reward_redeemed_log': 'Reward "{title}" redeemed by {user}',
+        'audio_not_found': 'Audio file not found: {path}',
+        'audio_playback_error': 'Audio playback error: {error}',
         'voice_engine': 'VOICE ENGINE:',
         'volume': 'VOLUME:',
         'test_voice': '[ ▶ TEST VOICE ]',
@@ -517,7 +555,6 @@ TRANSLATIONS = {
         'add_user': '[ + ADD ]',
         'remove_selected': '[ - REMOVE SELECTED (DEL) ]',
         'rewards_title': '// TWITCH CHANNEL POINTS',
-        'rewards_desc': 'INTEGRATION VIA TWITCH EVENTSUB / PUBSUB\nAUTO-READ CUSTOM REWARDS BY TITLE & ID\n\nSTATUS: [ COMING SOON ]',
         'test_speech_log': 'Testing TTS [{voice}, Vol {vol}%]: "{text}"',
         'test_phrase': 'Audio check. Speech synthesis system active.',
         'connected_as': 'Connected as {nick}',
@@ -681,6 +718,85 @@ class AppTitleBar(QWidget):
         self._drag_pos = None
 
 
+class SidebarNavigation(QWidget):
+    tab_changed = pyqtSignal(int)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setAttribute(Qt.WA_StyledBackground, True)
+        self.setProperty('class', 'PixelCard')
+        self.expanded = True
+        self.current_index = 0
+        self.buttons = []
+
+        self.layout = QVBoxLayout(self)
+        self.layout.setContentsMargins(8, 8, 8, 8)
+        self.layout.setSpacing(6)
+
+        self.toggle_btn = QPushButton(t('nav_toggle'))
+        self.toggle_btn.setCursor(Qt.PointingHandCursor)
+        self.toggle_btn.clicked.connect(self.toggle)
+        self.layout.addWidget(self.toggle_btn)
+
+        self.items = [
+            ('[ S ]', 'nav_settings'),
+            ('[ L ]', 'tab_log'),
+            ('[ B ]', 'tab_blacklist'),
+            ('[ R ]', 'tab_rewards'),
+        ]
+        for i, (glyph, label_key) in enumerate(self.items):
+            btn = QPushButton(f'{glyph}  {t(label_key)}')
+            btn.setProperty('class', 'SegmentBtn')
+            btn.setProperty('active', 'true' if i == 0 else 'false')
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.clicked.connect(lambda _, idx=i: self.set_index(idx))
+            self.layout.addWidget(btn)
+            self.buttons.append((btn, glyph, label_key))
+
+        self.layout.addStretch()
+        self.start_btn = QPushButton(t('start_bot'))
+        self.start_btn.setObjectName('startBtn')
+        self.start_btn.setCursor(Qt.PointingHandCursor)
+        self.layout.addWidget(self.start_btn)
+        self.setFixedWidth(190)
+
+    def toggle(self):
+        self.expanded = not self.expanded
+        self.setFixedWidth(190 if self.expanded else 64)
+        self.toggle_btn.setText(t('nav_toggle_expand') if not self.expanded else t('nav_toggle'))
+        for btn, glyph, label_key in self.buttons:
+            btn.setText(f'{glyph}  {t(label_key)}' if self.expanded else glyph)
+        self.update_running_state(self.start_btn.objectName() == 'stopBtn')
+
+    def set_index(self, index):
+        if not 0 <= index < len(self.buttons):
+            return
+        self.current_index = index
+        for i, (btn, _, _) in enumerate(self.buttons):
+            active = i == index
+            btn.setProperty('active', 'true' if active else 'false')
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
+        self.tab_changed.emit(index)
+
+    def update_texts(self, is_running=False):
+        self.toggle_btn.setText(
+            t('nav_toggle_expand') if not self.expanded else t('nav_toggle')
+        )
+        for btn, glyph, label_key in self.buttons:
+            btn.setText(f'{glyph}  {t(label_key)}' if self.expanded else glyph)
+        self.update_running_state(is_running)
+
+    def update_running_state(self, is_running):
+        if self.expanded:
+            self.start_btn.setText(t('stop_bot') if is_running else t('start_bot'))
+        else:
+            self.start_btn.setText('[ ■ ]' if is_running else '[ ▶ ]')
+        self.start_btn.setObjectName('stopBtn' if is_running else 'startBtn')
+        self.start_btn.style().unpolish(self.start_btn)
+        self.start_btn.style().polish(self.start_btn)
+
+
 class SegmentedSwitch(QWidget):
     tab_changed = pyqtSignal(int)
 
@@ -725,7 +841,18 @@ class ControlsPanel(QWidget):
         self.setAttribute(Qt.WA_StyledBackground, True)
         self.setProperty('class', 'PixelCard')
 
-        layout = QVBoxLayout(self)
+        root_layout = QVBoxLayout(self)
+        root_layout.setContentsMargins(0, 0, 0, 0)
+        root_layout.setSpacing(0)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QScrollArea.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+
+        content = QWidget()
+        content.setAttribute(Qt.WA_StyledBackground, True)
+        layout = QVBoxLayout(content)
         layout.setContentsMargins(14, 14, 14, 14)
         layout.setSpacing(8)
 
@@ -766,6 +893,16 @@ class ControlsPanel(QWidget):
 
         layout.addSpacing(4)
 
+        self.prefix_lbl = QLabel(t('tts_prefix'))
+        layout.addWidget(self.prefix_lbl)
+        self.prefix_edit = QLineEdit()
+        self.prefix_edit.setText('!')
+        self.prefix_edit.setMaxLength(16)
+        self.prefix_edit.setPlaceholderText(t('tts_prefix_placeholder'))
+        layout.addWidget(self.prefix_edit)
+
+        layout.addSpacing(4)
+
         self.voice_ru_lbl = QLabel(t('voice_ru'))
         layout.addWidget(self.voice_ru_lbl)
         self.voice_ru_box = QComboBox()
@@ -795,18 +932,19 @@ class ControlsPanel(QWidget):
         self.volume_slider.setValue(25)
         self.volume_slider.valueChanged.connect(lambda v: self.vol_val_lbl.setText(f'{v}%'))
         layout.addWidget(self.volume_slider)
+        layout.addStretch()
+
+        scroll.setWidget(content)
+        root_layout.addWidget(scroll, stretch=1)
 
         self.test_btn = QPushButton(t('test_voice'))
         self.test_btn.setObjectName('testBtn')
         self.test_btn.setCursor(Qt.PointingHandCursor)
-        layout.addWidget(self.test_btn)
-
-        layout.addStretch()
-
-        self.start_btn = QPushButton(t('start_bot'))
-        self.start_btn.setObjectName('startBtn')
-        self.start_btn.setCursor(Qt.PointingHandCursor)
-        layout.addWidget(self.start_btn)
+        test_footer = QWidget()
+        footer_layout = QVBoxLayout(test_footer)
+        footer_layout.setContentsMargins(14, 8, 14, 14)
+        footer_layout.addWidget(self.test_btn)
+        root_layout.addWidget(test_footer)
 
     def set_voices(self, by_lang, all_voices, saved=None):
         saved = saved or {}
@@ -818,7 +956,7 @@ class ControlsPanel(QWidget):
             idx = box.findText(want)
             box.setCurrentIndex(idx if idx >= 0 else 0)
 
-    def update_texts(self, is_running=False):
+    def update_texts(self):
         self.hdr.setText(t('config_controls'))
         self.lang_lbl.setText(t('language'))
 
@@ -837,20 +975,12 @@ class ControlsPanel(QWidget):
         self.remember_check.setText(t('remember_token'))
         self.channel_lbl.setText(t('twitch_channel'))
         self.channel_edit.setPlaceholderText(t('channel_placeholder'))
+        self.prefix_lbl.setText(t('tts_prefix'))
+        self.prefix_edit.setPlaceholderText(t('tts_prefix_placeholder'))
         self.voice_ru_lbl.setText(t('voice_ru'))
         self.voice_en_lbl.setText(t('voice_en'))
         self.vol_lbl.setText(t('volume'))
         self.test_btn.setText(t('test_voice'))
-
-        if is_running:
-            self.start_btn.setText(t('stop_bot'))
-            self.start_btn.setObjectName('stopBtn')
-        else:
-            self.start_btn.setText(t('start_bot'))
-            self.start_btn.setObjectName('startBtn')
-
-        self.start_btn.style().unpolish(self.start_btn)
-        self.start_btn.style().polish(self.start_btn)
 
 
 class LogPanel(QWidget):
@@ -952,38 +1082,152 @@ class BlacklistPanel(QWidget):
         self.remove_btn.setText(t('remove_selected'))
 
 
-class RewardsPlaceholder(QWidget):
+class RewardConfigRow(QFrame):
+    def __init__(self, data=None, parent=None):
+        super().__init__(parent)
+        self.setProperty('class', 'PixelCard')
+        data = data or {}
+
+        layout = QGridLayout(self)
+        layout.setContentsMargins(10, 8, 10, 8)
+        layout.setSpacing(6)
+        layout.setColumnStretch(1, 1)
+
+        self.name_lbl = QLabel(t('reward_name'))
+        layout.addWidget(self.name_lbl, 0, 0)
+        self.title_edit = QLineEdit(str(data.get('title', '')))
+        self.title_edit.setReadOnly(True)
+        layout.addWidget(self.title_edit, 0, 1)
+
+        self.id_lbl = QLabel(t('reward_id'))
+        layout.addWidget(self.id_lbl, 1, 0)
+        self.id_edit = QLineEdit(str(data.get('id', '')))
+        self.id_edit.setReadOnly(True)
+        layout.addWidget(self.id_edit, 1, 1)
+
+        self.audio_lbl = QLabel(t('reward_audio'))
+        layout.addWidget(self.audio_lbl, 2, 0)
+        audio_layout = QHBoxLayout()
+        self.audio_edit = QLineEdit(str(data.get('audio', '')))
+        self.audio_edit.setPlaceholderText(t('reward_audio_placeholder'))
+        audio_layout.addWidget(self.audio_edit, 1)
+        self.browse_btn = QPushButton('...')
+        self.browse_btn.setFixedWidth(40)
+        self.browse_btn.clicked.connect(self.browse_audio)
+        audio_layout.addWidget(self.browse_btn)
+        layout.addLayout(audio_layout, 2, 1)
+        self.remove_btn = QPushButton(t('reward_remove'))
+        layout.addWidget(self.remove_btn, 3, 1)
+
+    def browse_audio(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            t('reward_audio'),
+            self.audio_edit.text(),
+            'Audio files (*.wav *.mp3 *.ogg *.flac *.m4a);;All files (*.*)',
+        )
+        if path:
+            self.audio_edit.setText(path)
+
+    def to_dict(self):
+        return {
+            'title': self.title_edit.text().strip(),
+            'id': self.id_edit.text().strip(),
+            'audio': self.audio_edit.text().strip(),
+        }
+
+    def update_texts(self):
+        self.name_lbl.setText(t('reward_name'))
+        self.id_lbl.setText(t('reward_id'))
+        self.audio_lbl.setText(t('reward_audio'))
+        self.remove_btn.setText(t('reward_remove'))
+        self.audio_edit.setPlaceholderText(t('reward_audio_placeholder'))
+
+
+class RewardsPanel(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setAttribute(Qt.WA_StyledBackground, True)
         self.setProperty('class', 'PixelCard')
+        self.rows = []
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(20, 30, 20, 30)
-        layout.setAlignment(Qt.AlignCenter)
-        layout.setSpacing(12)
-
-        glyph = QLabel(
-            "   [ · · · · · ]\n"
-            " [ · ·       · · ]\n"
-            " [ ·   REWARD  · ]\n"
-            " [ · ·       · · ]\n"
-            "   [ · · · · · ]"
-        )
-        glyph.setObjectName('rewardsGlyph')
-        glyph.setAlignment(Qt.AlignCenter)
-        layout.addWidget(glyph)
+        layout.setContentsMargins(14, 14, 14, 14)
+        layout.setSpacing(8)
 
         self.title = QLabel(t('rewards_title'))
-        self.title.setAlignment(Qt.AlignCenter)
-        self.title.setStyleSheet('font-size: 13px; font-weight: bold; color: #FFFFFF; letter-spacing: 2px;')
+        self.title.setProperty('class', 'CardHeader')
         layout.addWidget(self.title)
 
-        self.desc = QLabel(t('rewards_desc'))
-        self.desc.setAlignment(Qt.AlignCenter)
+        self.desc = QLabel(t('reward_connected_hint'))
+        self.desc.setWordWrap(True)
         self.desc.setStyleSheet('color: #666666; font-size: 10px; line-height: 1.6;')
         layout.addWidget(self.desc)
 
+        self.refresh_btn = QPushButton(t('reward_refresh'))
+        self.refresh_btn.clicked.connect(lambda: self.refresh_requested.emit())
+        layout.addWidget(self.refresh_btn)
+
+        self.status = QLabel('')
+        self.status.setStyleSheet('color: @ACCENT@;')
+        layout.addWidget(self.status)
+
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setFrameShape(QScrollArea.NoFrame)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.list_content = QWidget()
+        self.list_layout = QVBoxLayout(self.list_content)
+        self.list_layout.setContentsMargins(0, 0, 0, 0)
+        self.list_layout.setSpacing(8)
+        self.list_layout.addStretch()
+        self.scroll.setWidget(self.list_content)
+        layout.addWidget(self.scroll, 1)
+
+    refresh_requested = pyqtSignal()
+
+    def add_reward(self, data=None):
+        row = RewardConfigRow(data, self.list_content)
+        row.remove_btn.clicked.connect(lambda: self.remove_reward(row))
+        self.rows.append(row)
+        self.list_layout.insertWidget(self.list_layout.count() - 1, row)
+        return row
+
+    def remove_reward(self, row):
+        if row in self.rows:
+            self.rows.remove(row)
+            row.deleteLater()
+
+    def load_rewards(self, rewards):
+        for row in self.rows:
+            row.deleteLater()
+        self.rows = []
+        for data in rewards:
+            self.add_reward(data)
+
+    def load_channel_rewards(self, rewards):
+        audio_by_id = {
+            reward['id']: reward['audio']
+            for reward in self.reward_configs()
+            if reward['id']
+        }
+        entries = [
+            {
+                'id': str(reward.get('id', '')),
+                'title': str(reward.get('title', '')),
+                'audio': audio_by_id.get(str(reward.get('id', '')), ''),
+            }
+            for reward in rewards
+            if reward.get('id')
+        ]
+        self.load_rewards(entries)
+
+    def reward_configs(self):
+        return [row.to_dict() for row in self.rows]
+
     def update_texts(self):
         self.title.setText(t('rewards_title'))
-        self.desc.setText(t('rewards_desc'))
+        self.desc.setText(t('reward_connected_hint'))
+        self.refresh_btn.setText(t('reward_refresh'))
+        for row in self.rows:
+            row.update_texts()

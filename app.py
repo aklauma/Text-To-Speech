@@ -2,9 +2,18 @@ import asyncio
 import json
 import os
 import sys
+import threading
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
 
-from PyQt5.QtCore import QEvent, QRect, Qt, QThread, pyqtSignal
+from PyQt5.QtCore import QEvent, QObject, QRect, QThread, QTimer, Qt, QUrl, pyqtSignal
 from PyQt5.QtGui import QFont, QFontDatabase, QIcon, QKeySequence
+from PyQt5.QtMultimedia import QMediaContent, QMediaPlayer
+try:
+    from PyQt5.QtWebSockets import QWebSocket
+except ImportError:
+    QWebSocket = None
 from PyQt5.QtWidgets import (
     QApplication, QHBoxLayout, QMainWindow, QShortcut, QSizeGrip, QStackedWidget,
     QVBoxLayout, QWidget,
@@ -13,8 +22,8 @@ from twitchio.ext import commands
 
 from tts import get_tts_engine, list_voices, list_voices_by_lang
 from ui import (
-    AppTitleBar, BlacklistPanel, ControlsPanel, LogPanel, RewardsPlaceholder,
-    SegmentedSwitch, TRANSLATIONS, load_stylesheet_with_accent, set_language, t,
+    AppTitleBar, BlacklistPanel, ControlsPanel, LogPanel, RewardsPanel,
+    SidebarNavigation, TRANSLATIONS, load_stylesheet_with_accent, set_language, t,
 )
 
 
@@ -31,16 +40,300 @@ else:
 SETTINGS_PATH = os.path.join(APP_DIR, 'settings.json')
 
 
+def normalize_prefix(prefix):
+    prefix = (prefix or '!').strip()
+    return prefix if prefix else '!'
+
+
+class ChannelPointsEventSub(QObject):
+    log = pyqtSignal(str)
+    redemption = pyqtSignal(str, str, str)
+    rewards_loaded = pyqtSignal(int, object)
+    rewards_load_failed = pyqtSignal(int, str)
+    authorized = pyqtSignal(int, str, str)
+    authorization_failed = pyqtSignal(int, str)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.token = ''
+        self.channel = ''
+        self.client_id = ''
+        self.broadcaster_id = ''
+        self.connect_url = 'wss://eventsub.wss.twitch.tv/ws'
+        self._running = False
+        self._reconnecting = False
+        self._closing_for_reconnect = False
+        self._retry_scheduled = False
+        self.keepalive_interval = 15000
+        self._generation = 0
+        self._reward_request_id = 0
+        self.socket = None
+        self.keepalive_timer = QTimer(self)
+        self.keepalive_timer.setSingleShot(True)
+        self.keepalive_timer.timeout.connect(self._on_keepalive_timeout)
+        self.authorized.connect(self._connect)
+        self.authorization_failed.connect(self._on_authorization_failed)
+
+    def start(self, token, channel):
+        token = token.replace('oauth:', '').strip()
+        channel = channel.strip().lstrip('#')
+        if self._running and (token, channel) == (self.token, self.channel):
+            return
+        self.stop()
+        self.token = token
+        self.channel = channel
+        self.connect_url = 'wss://eventsub.wss.twitch.tv/ws'
+        self._reconnecting = False
+        self._closing_for_reconnect = False
+        self._retry_scheduled = False
+        self._running = True
+        generation = self._generation
+        threading.Thread(
+            target=self._authorize,
+            args=(token, channel, generation),
+            daemon=True,
+        ).start()
+
+    def _authorize(self, token, channel, generation):
+        try:
+            client_id, broadcaster_id = self._resolve_channel(token, channel)
+            self.authorized.emit(generation, client_id, broadcaster_id)
+        except Exception as e:
+            self.authorization_failed.emit(generation, str(e))
+
+    def load_rewards(self, token, channel):
+        token = token.replace('oauth:', '').strip()
+        channel = channel.strip().lstrip('#')
+        self._reward_request_id += 1
+        request_id = self._reward_request_id
+        threading.Thread(
+            target=self._fetch_rewards,
+            args=(token, channel, request_id),
+            daemon=True,
+        ).start()
+        return request_id
+
+    def _resolve_channel(self, token, channel):
+        validated = self._api_request(
+            'https://id.twitch.tv/oauth2/validate',
+            auth_scheme='OAuth',
+            token=token,
+        )
+        client_id = validated.get('client_id')
+        user_id = validated.get('user_id')
+        scopes = validated.get('scopes', [])
+        if not client_id or not user_id:
+            raise RuntimeError('The token is invalid or is not a user access token')
+        required_scopes = {'channel:read:redemptions', 'channel:manage:redemptions'}
+        if not required_scopes.intersection(scopes):
+            raise RuntimeError(
+                'Token needs channel:read:redemptions or '
+                'channel:manage:redemptions. Generate a new token with one of these scopes.'
+            )
+
+        users = self._api_request(
+            'https://api.twitch.tv/helix/users?' + urlencode({'login': channel}),
+            client_id=client_id,
+            token=token,
+        ).get('data', [])
+        if not users:
+            raise RuntimeError(f'Twitch channel not found: {channel}')
+        broadcaster_id = str(users[0]['id'])
+        if str(user_id) != broadcaster_id:
+            raise RuntimeError('The OAuth token must belong to the channel broadcaster')
+        return client_id, broadcaster_id
+
+    def _fetch_rewards(self, token, channel, request_id):
+        try:
+            client_id, broadcaster_id = self._resolve_channel(token, channel)
+            rewards = []
+            cursor = None
+            while True:
+                params = {'broadcaster_id': broadcaster_id, 'first': 50}
+                if cursor:
+                    params['after'] = cursor
+                response = self._api_request(
+                    'https://api.twitch.tv/helix/channel_points/custom_rewards?'
+                    + urlencode(params),
+                    client_id=client_id,
+                    token=token,
+                )
+                rewards.extend(response.get('data', []))
+                cursor = response.get('pagination', {}).get('cursor')
+                if not cursor:
+                    break
+            self.rewards_loaded.emit(request_id, rewards)
+        except Exception as e:
+            self.rewards_load_failed.emit(request_id, str(e))
+
+    def _api_request(self, url, method='GET', body=None, auth_scheme='Bearer',
+                     client_id=None, token=None):
+        headers = {'Authorization': f'{auth_scheme} {token or self.token}'}
+        if client_id:
+            headers['Client-Id'] = client_id
+        data = None
+        if body is not None:
+            data = json.dumps(body).encode('utf-8')
+            headers['Content-Type'] = 'application/json'
+        request = Request(url, data=data, headers=headers, method=method)
+        try:
+            with urlopen(request, timeout=15) as response:
+                content = response.read().decode('utf-8')
+                return json.loads(content) if content else {}
+        except HTTPError as e:
+            detail = e.read().decode('utf-8', errors='replace')
+            raise RuntimeError(f'Twitch API returned HTTP {e.code}: {detail}') from e
+        except URLError as e:
+            raise RuntimeError(f'Twitch API connection failed: {e.reason}') from e
+
+    def _connect(self, generation, client_id, broadcaster_id):
+        if not self._running or generation != self._generation:
+            return
+        if QWebSocket is None:
+            self._running = False
+            self.log.emit('Channel points error: PyQt5.QtWebSockets is unavailable')
+            return
+        self.client_id = client_id
+        self.broadcaster_id = broadcaster_id
+        self.socket = QWebSocket()
+        self.socket.textMessageReceived.connect(self._on_message)
+        self.socket.disconnected.connect(self._on_disconnected)
+        self.socket.error.connect(self._on_socket_error)
+        self.socket.open(QUrl(self.connect_url))
+
+    def _on_message(self, raw):
+        if not self._running or self.sender() is not self.socket:
+            return
+        try:
+            payload = json.loads(raw).get('payload', {})
+            message_type = payload.get('metadata', {}).get('message_type')
+            if message_type == 'session_welcome':
+                session = payload.get('session', {})
+                timeout = session.get('keepalive_timeout_seconds', 10)
+                self.keepalive_interval = (timeout + 5) * 1000
+                if not self._reconnecting:
+                    threading.Thread(
+                        target=self._subscribe,
+                        args=(
+                            session['id'],
+                            self._generation,
+                            self.client_id,
+                            self.broadcaster_id,
+                            self.token,
+                        ),
+                        daemon=True,
+                    ).start()
+                self._reconnecting = False
+                self.log.emit('Channel points EventSub: connected')
+            elif message_type == 'session_reconnect':
+                reconnect_url = payload.get('session', {}).get('reconnect_url')
+                if not reconnect_url:
+                    raise RuntimeError('EventSub returned no reconnect URL')
+                self.connect_url = reconnect_url
+                self._reconnecting = True
+                self._closing_for_reconnect = True
+                self.socket.close()
+            elif message_type == 'notification':
+                event = payload.get('event', {})
+                reward = event.get('reward', {})
+                reward_id = str(reward.get('id', '')).strip()
+                title = str(reward.get('title', '')).strip()
+                user = str(event.get('user_login') or event.get('user_name') or '')
+                if reward_id:
+                    self.redemption.emit(reward_id, title, user)
+            elif message_type == 'revocation':
+                subscription = payload.get('subscription', {})
+                self.log.emit(
+                    'Channel points subscription revoked: '
+                    + str(subscription.get('status', 'unknown'))
+                )
+            if self._running:
+                self.keepalive_timer.start(self.keepalive_interval)
+        except Exception as e:
+            self.log.emit(f'Channel points EventSub error: {e}')
+
+    def _subscribe(self, session_id, generation, client_id, broadcaster_id, token):
+        if not self._running or generation != self._generation:
+            return
+        try:
+            self._api_request(
+                'https://api.twitch.tv/helix/eventsub/subscriptions',
+                method='POST',
+                client_id=client_id,
+                token=token,
+                body={
+                    'type': 'channel.channel_points_custom_reward_redemption.add',
+                    'version': '1',
+                    'condition': {'broadcaster_user_id': broadcaster_id},
+                    'transport': {'method': 'websocket', 'session_id': session_id},
+                },
+            )
+            if self._running and generation == self._generation:
+                self.log.emit('Channel points redemption subscription active')
+        except Exception as e:
+            if self._running and generation == self._generation:
+                self.log.emit(f'Channel points subscription error: {e}')
+
+    def _on_disconnected(self):
+        if self.sender() is not self.socket:
+            return
+        self.keepalive_timer.stop()
+        if not self._running:
+            return
+        if self._closing_for_reconnect:
+            self._closing_for_reconnect = False
+            self.socket.open(QUrl(self.connect_url))
+            return
+        self.log.emit('Channel points EventSub disconnected; reconnecting...')
+        if not self._retry_scheduled:
+            self._retry_scheduled = True
+            generation = self._generation
+            QTimer.singleShot(5000, lambda: self._retry_connection(generation))
+
+    def _retry_connection(self, generation):
+        self._retry_scheduled = False
+        if self._running and self.socket and generation == self._generation:
+            self.connect_url = 'wss://eventsub.wss.twitch.tv/ws'
+            self._reconnecting = False
+            self.socket.open(QUrl(self.connect_url))
+
+    def _on_socket_error(self, _error):
+        if self._running and self.sender() is self.socket:
+            self.log.emit(f'Channel points WebSocket error: {self.socket.errorString()}')
+
+    def _on_keepalive_timeout(self):
+        if self._running and self.socket:
+            self.log.emit('Channel points EventSub keepalive timed out')
+            self.socket.close()
+
+    def _on_authorization_failed(self, generation, error):
+        if generation != self._generation:
+            return
+        self._running = False
+        self.log.emit(f'Channel points authorization error: {error}')
+
+    def stop(self):
+        self._running = False
+        self._generation += 1
+        self.keepalive_timer.stop()
+        if self.socket:
+            self.socket.close()
+            self.socket.deleteLater()
+            self.socket = None
+
+
 # ===================================================================
 # 5. TWITCH BOT И ФОНОВЫЙ ПОТОК
 # ===================================================================
 class TwitchBot(commands.Bot):
-    def __init__(self, token, channel, loop, on_log, on_text, blacklist):
+    def __init__(self, token, channel, loop, on_log, on_text, blacklist,
+                 prefix='!'):
         super().__init__(token=token, prefix='!!!',
                          initial_channels=[channel], loop=loop)
         self.on_log = on_log
         self.on_text = on_text
         self.blacklist = blacklist
+        self.prefix = normalize_prefix(prefix)
 
     async def event_ready(self):
         self.on_log(t('connected_as', nick=self.nick))
@@ -53,10 +346,12 @@ class TwitchBot(commands.Bot):
 
         content = message.content
         text = None
-        if content.startswith(('!tts ', '!ттс ')):
-            text = content[5:]
-        elif content.startswith('!'):
-            text = content[1:]
+        tts_prefix = f'{self.prefix}tts '
+        ru_tts_prefix = f'{self.prefix}ттс '
+        if content.startswith(tts_prefix) or content.startswith(ru_tts_prefix):
+            text = content[len(tts_prefix):]
+        elif content.startswith(self.prefix):
+            text = content[len(self.prefix):]
 
         if text and text.strip():
             self.on_log(f'{message.author.name}: {text}')
@@ -67,12 +362,13 @@ class BotThread(QThread):
     log = pyqtSignal(str)
     stopped = pyqtSignal()
 
-    def __init__(self, token, channel, tts, blacklist):
+    def __init__(self, token, channel, tts, blacklist, prefix='!'):
         super().__init__()
         self.token = token.replace('oauth:', '').strip()
         self.channel = channel.strip().lstrip('#')
         self.tts = tts
         self.blacklist = blacklist
+        self.prefix = normalize_prefix(prefix)
         self.loop = None
         self.bot = None
 
@@ -81,7 +377,8 @@ class BotThread(QThread):
         asyncio.set_event_loop(self.loop)
         try:
             self.bot = TwitchBot(self.token, self.channel, self.loop,
-                                 self.log.emit, self.tts.speak, self.blacklist)
+                             self.log.emit, self.tts.speak, self.blacklist,
+                             self.prefix)
             self.loop.run_until_complete(self.bot.start())
         except Exception as e:
             self.log.emit(f'Error: {e}')
@@ -119,12 +416,22 @@ class Window(QMainWindow):
         self.tts = get_tts_engine()
         self.thread = None
         self.blacklist = set()
+        self.reward_players = {}
+        self._latest_rewards_request = 0
 
         self._setup_ui()
+        self.eventsub = ChannelPointsEventSub(self)
+        self.eventsub.log.connect(self.append_log)
+        self.eventsub.redemption.connect(self.on_reward_redemption)
+        self.eventsub.rewards_loaded.connect(self.on_channel_rewards_loaded)
+        self.eventsub.rewards_load_failed.connect(self.on_channel_rewards_load_failed)
         self._populate_voices()
         self.load_settings()
         self.apply_audio()
         self._connect_signals()
+        if (self.controls_panel.token_edit.text().strip()
+                and self.controls_panel.channel_edit.text().strip()):
+            self.load_channel_rewards()
 
         self.setMouseTracking(True)
         self.central_widget.setMouseTracking(True)
@@ -149,29 +456,21 @@ class Window(QMainWindow):
         content_layout.setContentsMargins(12, 12, 12, 12)
         content_layout.setSpacing(12)
 
-        self.controls_panel = ControlsPanel(self)
-        self.controls_panel.setFixedWidth(330)
-        content_layout.addWidget(self.controls_panel)
-
-        right_container = QWidget(self)
-        right_layout = QVBoxLayout(right_container)
-        right_layout.setContentsMargins(0, 0, 0, 0)
-        right_layout.setSpacing(8)
-
-        self.tabs_switch = SegmentedSwitch([t('tab_log'), t('tab_blacklist'), t('tab_rewards')], self)
-        right_layout.addWidget(self.tabs_switch)
+        self.sidebar = SidebarNavigation(self)
+        content_layout.addWidget(self.sidebar)
 
         self.stacked_widget = QStackedWidget(self)
+        self.controls_panel = ControlsPanel(self)
         self.log_panel = LogPanel(self)
         self.blacklist_panel = BlacklistPanel(self)
-        self.rewards_panel = RewardsPlaceholder(self)
+        self.rewards_panel = RewardsPanel(self)
 
+        self.stacked_widget.addWidget(self.controls_panel)
         self.stacked_widget.addWidget(self.log_panel)
         self.stacked_widget.addWidget(self.blacklist_panel)
         self.stacked_widget.addWidget(self.rewards_panel)
 
-        right_layout.addWidget(self.stacked_widget)
-        content_layout.addWidget(right_container, stretch=1)
+        content_layout.addWidget(self.stacked_widget, stretch=1)
 
         root_layout.addLayout(content_layout)
 
@@ -181,13 +480,14 @@ class Window(QMainWindow):
         self.controls_panel.set_voices(by_lang, all_voices)
 
     def _connect_signals(self):
-        self.tabs_switch.tab_changed.connect(self.stacked_widget.setCurrentIndex)
+        self.sidebar.tab_changed.connect(self.stacked_widget.setCurrentIndex)
         self.controls_panel.lang_box.currentIndexChanged.connect(self.on_language_changed)
         self.controls_panel.voice_ru_box.currentTextChanged.connect(self.apply_audio)
         self.controls_panel.voice_en_box.currentTextChanged.connect(self.apply_audio)
         self.controls_panel.volume_slider.valueChanged.connect(self.apply_audio)
         self.controls_panel.test_btn.clicked.connect(self.test_speech)
-        self.controls_panel.start_btn.clicked.connect(self.toggle_bot)
+        self.sidebar.start_btn.clicked.connect(self.toggle_bot)
+        self.rewards_panel.refresh_requested.connect(self.load_channel_rewards)
 
         self.blacklist_panel.add_btn.clicked.connect(self.add_blacklist)
         self.blacklist_panel.user_edit.returnPressed.connect(self.add_blacklist)
@@ -296,8 +596,8 @@ class Window(QMainWindow):
     def update_ui_texts(self):
         is_running = bool(self.thread and self.thread.isRunning())
         self.title_bar.update_texts()
-        self.controls_panel.update_texts(is_running=is_running)
-        self.tabs_switch.update_texts([t('tab_log'), t('tab_blacklist'), t('tab_rewards')])
+        self.controls_panel.update_texts()
+        self.sidebar.update_texts(is_running)
         self.log_panel.update_texts()
         self.blacklist_panel.update_texts()
         self.rewards_panel.update_texts()
@@ -316,6 +616,67 @@ class Window(QMainWindow):
         voices = f"{self.tts.voice_by_lang.get('ru', '')} / {self.tts.voice_by_lang.get('en', '')}"
         self.append_log(t('test_speech_log', voice=voices, vol=self.tts.volume, text=phrase))
         self.tts.speak(phrase)
+
+    def load_channel_rewards(self):
+        token = self.controls_panel.token_edit.text().strip()
+        channel = self.controls_panel.channel_edit.text().strip()
+        if not token or not channel:
+            self.rewards_panel.status.setText(t('error_credentials'))
+            return
+        self.rewards_panel.status.setText(t('reward_list_loading'))
+        self._latest_rewards_request = self.eventsub.load_rewards(token, channel)
+        self.eventsub.start(token, channel)
+
+    def ensure_eventsub_for_rewards(self):
+        token = self.controls_panel.token_edit.text().strip()
+        channel = self.controls_panel.channel_edit.text().strip()
+        if token and channel:
+            self.eventsub.start(token, channel)
+
+    def on_channel_rewards_loaded(self, request_id, rewards):
+        if request_id != self._latest_rewards_request:
+            return
+        self.rewards_panel.load_channel_rewards(rewards)
+        if rewards:
+            self.rewards_panel.status.setText(
+                t('reward_list_loaded', count=len(rewards))
+            )
+        else:
+            self.rewards_panel.status.setText(t('reward_list_empty'))
+
+    def on_channel_rewards_load_failed(self, request_id, error):
+        if request_id != self._latest_rewards_request:
+            return
+        self.rewards_panel.status.setText(t('reward_list_error', error=error))
+        self.append_log(t('reward_list_error', error=error))
+
+    def on_reward_redemption(self, reward_id, title, user):
+        if user.lower() in self.blacklist:
+            return
+        for configured in self.rewards_panel.rows:
+            reward = configured.to_dict()
+            if reward['id'] == reward_id:
+                audio_path = reward['audio']
+                if audio_path:
+                    self.play_reward_audio(reward_id, audio_path)
+                self.append_log(t('reward_redeemed_log', title=title, user=user))
+                return
+
+    def play_reward_audio(self, reward_id, audio_path):
+        if not os.path.isfile(audio_path):
+            self.append_log(t('audio_not_found', path=audio_path))
+            return
+        player = self.reward_players.get(reward_id)
+        if player is None:
+            player = QMediaPlayer(self)
+            player.error.connect(
+                lambda error: self.append_log(
+                    t('audio_playback_error', error=player.errorString())
+                )
+            )
+            self.reward_players[reward_id] = player
+        player.setMedia(QMediaContent(QUrl.fromLocalFile(audio_path)))
+        player.play()
 
     def append_log(self, text):
         self.log_panel.append_message(text)
@@ -343,7 +704,7 @@ class Window(QMainWindow):
 
     def toggle_bot(self):
         if self.thread and self.thread.isRunning():
-            self.controls_panel.start_btn.setEnabled(False)
+            self.sidebar.start_btn.setEnabled(False)
             self.thread.stop()
         else:
             token = self.controls_panel.token_edit.text().strip()
@@ -354,27 +715,27 @@ class Window(QMainWindow):
 
             self._set_ui_running_state(True)
             self.append_log(t('connecting'))
-            self.thread = BotThread(token, channel, self.tts, self.blacklist)
+            self.thread = BotThread(
+                token,
+                channel,
+                self.tts,
+                self.blacklist,
+                self.controls_panel.prefix_edit.text(),
+            )
             self.thread.log.connect(self.append_log)
             self.thread.stopped.connect(self.on_bot_stopped)
             self.thread.start()
+            if self.rewards_panel.rows:
+                self.ensure_eventsub_for_rewards()
 
     def _set_ui_running_state(self, is_running):
         self.title_bar.set_status(is_running)
         self.controls_panel.token_edit.setEnabled(not is_running)
         self.controls_panel.channel_edit.setEnabled(not is_running)
         self.controls_panel.remember_check.setEnabled(not is_running)
-        self.controls_panel.start_btn.setEnabled(True)
-
-        if is_running:
-            self.controls_panel.start_btn.setText(t('stop_bot'))
-            self.controls_panel.start_btn.setObjectName('stopBtn')
-        else:
-            self.controls_panel.start_btn.setText(t('start_bot'))
-            self.controls_panel.start_btn.setObjectName('startBtn')
-
-        self.controls_panel.start_btn.style().unpolish(self.controls_panel.start_btn)
-        self.controls_panel.start_btn.style().polish(self.controls_panel.start_btn)
+        self.controls_panel.prefix_edit.setEnabled(not is_running)
+        self.sidebar.start_btn.setEnabled(True)
+        self.sidebar.update_running_state(is_running)
 
     def on_bot_stopped(self):
         self.thread = None
@@ -401,9 +762,22 @@ class Window(QMainWindow):
         self.update_ui_texts()
 
         self.controls_panel.channel_edit.setText(s.get('channel', ''))
+        self.controls_panel.prefix_edit.setText(s.get('prefix', '!'))
         token = s.get('token', '')
         self.controls_panel.token_edit.setText(token)
         self.controls_panel.remember_check.setChecked(bool(token))
+        rewards = s.get('rewards', [])
+        if not isinstance(rewards, list):
+            rewards = []
+        if not rewards and (s.get('reward_id') or s.get('reward_title')):
+            rewards = [{
+                'id': s.get('reward_id', ''),
+                'title': s.get('reward_title', ''),
+                'audio': '',
+            }]
+        self.rewards_panel.load_rewards(
+            [reward for reward in rewards if isinstance(reward, dict)]
+        )
 
         vol = s.get('volume', 25)
         self.controls_panel.volume_slider.setValue(vol)
@@ -421,6 +795,7 @@ class Window(QMainWindow):
     def closeEvent(self, event):
         s = {
             'channel': self.controls_panel.channel_edit.text(),
+            'prefix': normalize_prefix(self.controls_panel.prefix_edit.text()),
             'voice_ru': self.controls_panel.voice_ru_box.currentText(),
             'voice_en': self.controls_panel.voice_en_box.currentText(),
             'volume': self.controls_panel.volume_slider.value(),
@@ -428,6 +803,7 @@ class Window(QMainWindow):
                       if self.controls_panel.remember_check.isChecked() else ''),
             'blacklist': sorted(self.blacklist),
             'language': self.controls_panel.lang_box.currentData() or 'auto',
+            'rewards': self.rewards_panel.reward_configs(),
         }
         try:
             with open(SETTINGS_PATH, 'w', encoding='utf-8') as f:
@@ -438,6 +814,7 @@ class Window(QMainWindow):
         if self.thread and self.thread.isRunning():
             self.thread.stop()
             self.thread.wait()
+        self.eventsub.stop()
         event.accept()
 
 

@@ -9,13 +9,19 @@ Minimalist pixelated desktop application that reads Twitch chat messages aloud u
 - **Dashboard (Split View)**: Settings and live chat stream visible side-by-side on a single screen.
 - **Voice per language**: choose separate Windows SAPI5 voices for Russian and English. Each chat message is split by alphabet, so mixed text is read by the matching voice. Defaults: the first Russian voice, and Microsoft Zira for English if installed. The `[ TEST VOICE ]` button reads one phrase in each language.
 - Volume slider and one-click [ TEST VOICE ] preview
+- Configurable command prefix (default `!`, for example `#tts hello` or `#hello`)
+- Per-reward audio playback for Twitch channel-points redemptions; load the channel's reward list and choose an audio file for each reward
+- Scrollable settings page with a fixed test button; bot start/stop lives in the left navigation
+- Collapsible left-side pixel-glyph navigation
+- Reward redemption monitoring runs independently from the chat TTS bot
 - **System Adaptation**: Automatically inherits the Windows system accent color (via DWM registry) and system language (`SYSTEM`, `RU`, `EN`).
-- **Inline Navigation**: Seamlessly switch between `[ LOG ]`, `[ BLACKLIST ]`, and `[ REWARDS ]` (coming soon) without modal popups.
+- **Inline Navigation**: Switch between settings, `[ LOG ]`, `[ BLACKLIST ]`, and `[ REWARDS ]` without modal popups.
 - **Blacklist Filter**: Ignore specific chat users with fast addition and removal (via button or `Delete` key).
 
 ## Built with
 - Python 3
 - PyQt5
+- Qt Multimedia and Qt WebSockets (included with PyQt5)
 - TwitchIO
 - pywin32 (Windows SAPI5)
 
@@ -31,9 +37,19 @@ Minimalist pixelated desktop application that reads Twitch chat messages aloud u
 ## Usage
 1. Enter your OAuth token and Twitch channel name.
 2. Choose Russian and English voices, set the volume, press `[ TEST VOICE ]`.
-3. Press `[ START BOT ]`.
-4. Messages in chat that start with `!` (for example `!tts hello`) are read aloud.
-5. To ignore a user, add their nickname on the `[ BLACKLIST ]` tab.
+3. Press `[ START BOT ]` in the left navigation.
+4. Messages in chat that start with the configured prefix (default `!`, for example `!tts hello`) are read aloud.
+5. In `[ REWARDS ]`, load the channel's rewards and choose an audio file for each one. The app matches redemptions by the reward ID returned by Twitch and plays the selected audio.
+6. To ignore a user, add their nickname on the `[ BLACKLIST ]` tab.
+
+The reward list and redemption detection use Twitch APIs. The OAuth token must belong to the channel broadcaster and include either `channel:read:redemptions` or `channel:manage:redemptions`. If the existing token lacks both scopes, generate a new token with one of them. This lets the app read reward IDs automatically rather than waiting for a test redemption or requiring manual ID entry.
+
+## Build executable
+```powershell
+py -3.13 -m pip install -r requirements.txt pyinstaller
+py -3.13 -m PyInstaller --clean --noconfirm --onefile --windowed --name TwitchTTS --icon assets\icon.ico --add-data "assets;assets" app.py
+```
+The executable is created at `dist\TwitchTTS.exe`.
 
 ## Run from source
 ```bash
@@ -42,7 +58,7 @@ python app.py
 ```
 
 ## Settings
-Settings are saved to `settings.json` next to the executable: channel, voices for each language, volume, blacklist, UI language, and optionally the OAuth token. If "Remember token" is on, the token is stored in plain text, so do not share this file.
+Settings are saved to `settings.json` next to the executable: channel, command prefix, voices for each language, volume, blacklist, reward IDs/titles/audio paths, UI language, and optionally the OAuth token. If "Remember token" is on, the token is stored in plain text, so do not share this file.
 
 ## Credits
 - UI design and window resizing: [@PlYtK](https://github.com/PlYtK)
