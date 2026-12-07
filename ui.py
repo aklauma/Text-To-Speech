@@ -51,6 +51,28 @@ QLabel {
     font-weight: bold;
 }
 
+#soundTestStatus {
+    font-size: 10px;
+    color: #888888;
+}
+
+#soundTestStatus[state="ok"] {
+    color: #FFFFFF;
+    font-weight: bold;
+}
+
+#soundTestStatus[state="error"] {
+    color: @ACCENT@;
+    font-weight: bold;
+}
+
+QFrame[class="PixelDivider"] {
+    background-color: #242424;
+    border: none;
+    max-height: 1px;
+    min-height: 1px;
+}
+
 QWidget[class="TransparentPage"] {
     background-color: transparent;
 }
@@ -682,6 +704,7 @@ TRANSLATIONS = {
         'live': '( ● ) В ЭФИРЕ',
         'tab_log': 'ЛОГ',
         'tab_blacklist': 'ЧЁРНЫЙ СПИСОК',
+        'tab_sounds': 'ЗВУКИ',
         'tab_rewards': 'НАГРАДЫ',
         'config_controls': '// НАСТРОЙКИ И УПРАВЛЕНИЕ',
         'language': 'ЯЗЫК ИНТЕРФЕЙСА:',
@@ -743,6 +766,25 @@ TRANSLATIONS = {
         'word_placeholder': 'слово или фраза',
         'add_user': 'ДОБАВИТЬ',
         'remove_selected': 'УДАЛИТЬ (DEL)',
+        'sounds_title': '// ЗВУКИ НА ФРАЗЫ',
+        'sounds_hint': 'Когда в чате появляется указанная фраза — проигрывается выбранный звук.',
+        'sound_add': 'ДОБАВИТЬ ФРАЗУ',
+        'sound_phrase': 'ФРАЗА',
+        'sound_phrase_placeholder': 'например: бум или !мем',
+        'sound_skip_tts': 'НЕ ОЗВУЧИВАТЬ TTS',
+        'sound_test_tip': 'Прослушать звук',
+        'sound_volume': 'ГРОМКОСТЬ ЗВУКОВ:',
+        'sound_empty_hint': 'Пока нет привязанных звуков — нажмите «ДОБАВИТЬ ФРАЗУ»',
+        'sound_triggered_log': 'Звук «{phrase}» вызван пользователем {user}',
+        'sound_test_placeholder': 'проверить фразу (например: привет, бум!)',
+        'sound_test_btn': 'ПРОВЕРИТЬ',
+        'sound_test_empty': 'Введите текст сообщения для проверки',
+        'sound_test_no_match': 'Совпадений не найдено',
+        'sound_test_matched': 'Сработала фраза «{phrase}» → {file}',
+        'sound_test_matched_skip': 'Сработала фраза «{phrase}» → {file} (без TTS)',
+        'sound_test_playing': 'Воспроизведение: {file}',
+        'sound_test_no_audio': 'Сначала выберите аудиофайл',
+        'sound_test_log': 'Проверка звука [{phrase}]: "{text}"',
         'rewards_title': '// БАЛЛЫ КАНАЛА TWITCH',
         'test_speech_log': 'Проверка TTS [{voice}, Громкость {vol}%]: "{text}"',
         'test_phrase': 'Проверка звука. Тестовое сообщение.',
@@ -763,6 +805,7 @@ TRANSLATIONS = {
         'live': '( ● ) LIVE',
         'tab_log': 'LOG',
         'tab_blacklist': 'BLACKLIST',
+        'tab_sounds': 'SOUNDS',
         'tab_rewards': 'REWARDS',
         'config_controls': '// CONFIG & CONTROLS',
         'language': 'INTERFACE LANGUAGE:',
@@ -824,6 +867,25 @@ TRANSLATIONS = {
         'word_placeholder': 'word or phrase',
         'add_user': 'ADD',
         'remove_selected': 'REMOVE SELECTED (DEL)',
+        'sounds_title': '// PHRASE SOUNDS',
+        'sounds_hint': 'Plays the bound audio file whenever the specified phrase appears in chat.',
+        'sound_add': 'ADD PHRASE',
+        'sound_phrase': 'PHRASE',
+        'sound_phrase_placeholder': 'e.g. boom or !meme',
+        'sound_skip_tts': 'SKIP TTS',
+        'sound_test_tip': 'Preview sound',
+        'sound_volume': 'SOUND VOLUME:',
+        'sound_empty_hint': 'No phrase sounds yet — click "ADD PHRASE" to add one',
+        'sound_triggered_log': 'Sound "{phrase}" triggered by {user}',
+        'sound_test_placeholder': 'test a chat message (e.g. hey boom!)',
+        'sound_test_btn': 'TEST',
+        'sound_test_empty': 'Enter a sample message to test',
+        'sound_test_no_match': 'No matching phrase found',
+        'sound_test_matched': 'Matched "{phrase}" → {file}',
+        'sound_test_matched_skip': 'Matched "{phrase}" → {file} (skip TTS)',
+        'sound_test_playing': 'Playing: {file}',
+        'sound_test_no_audio': 'Choose an audio file first',
+        'sound_test_log': 'Sound test [{phrase}]: "{text}"',
         'rewards_title': '// TWITCH CHANNEL POINTS',
         'test_speech_log': 'Testing TTS [{voice}, Vol {vol}%]: "{text}"',
         'test_phrase': 'Audio check. Speech synthesis system active.',
@@ -1022,6 +1084,7 @@ class SidebarNavigation(QWidget):
             ('settings', 'nav_settings'),
             ('log', 'tab_log'),
             ('blacklist', 'tab_blacklist'),
+            ('sounds', 'tab_sounds'),
             ('rewards', 'tab_rewards'),
         ]
         for i, (icon_name, label_key) in enumerate(self.items):
@@ -1610,6 +1673,255 @@ class BlacklistPanel(QWidget):
         self.remove_word_btn.setText(f" {t('remove_selected')}")
         self.pages.updateGeometry()
         self.updateGeometry()
+
+
+class SoundTriggerRow(QFrame):
+    changed = pyqtSignal()
+    preview_requested = pyqtSignal(str)
+
+    def __init__(self, data=None, parent=None):
+        super().__init__(parent)
+        self.setAttribute(Qt.WA_StyledBackground, True)
+        self.setProperty('class', 'PixelCard')
+        data = data or {}
+
+        layout = QGridLayout(self)
+        layout.setContentsMargins(10, 8, 10, 8)
+        layout.setSpacing(6)
+        layout.setColumnStretch(1, 1)
+
+        self.phrase_lbl = QLabel(t('sound_phrase'))
+        layout.addWidget(self.phrase_lbl, 0, 0)
+        self.phrase_edit = QLineEdit(str(data.get('phrase', '')))
+        self.phrase_edit.setPlaceholderText(t('sound_phrase_placeholder'))
+        self.phrase_edit.textChanged.connect(lambda _: self.changed.emit())
+        layout.addWidget(self.phrase_edit, 0, 1)
+
+        self.audio_lbl = QLabel(t('reward_audio'))
+        layout.addWidget(self.audio_lbl, 1, 0)
+        audio_layout = QHBoxLayout()
+        audio_layout.setSpacing(6)
+        self.audio_edit = QLineEdit(str(data.get('audio', '')))
+        self.audio_edit.setPlaceholderText(t('reward_audio_placeholder'))
+        self.audio_edit.textChanged.connect(lambda _: self.changed.emit())
+        audio_layout.addWidget(self.audio_edit, 1)
+
+        self.browse_btn = PixelIconButton('folder', '', icon_size=16, role='default')
+        self.browse_btn.setFixedWidth(36)
+        self.browse_btn.setToolTip(t('reward_audio_browse'))
+        self.browse_btn.setCursor(Qt.PointingHandCursor)
+        self.browse_btn.clicked.connect(self.browse_audio)
+        audio_layout.addWidget(self.browse_btn)
+
+        self.preview_btn = PixelIconButton('play', '', icon_size=16, role='default')
+        self.preview_btn.setFixedWidth(36)
+        self.preview_btn.setToolTip(t('sound_test_tip'))
+        self.preview_btn.setCursor(Qt.PointingHandCursor)
+        self.preview_btn.clicked.connect(
+            lambda: self.preview_requested.emit(self.audio_edit.text().strip())
+        )
+        audio_layout.addWidget(self.preview_btn)
+        layout.addLayout(audio_layout, 1, 1)
+
+        bottom_layout = QHBoxLayout()
+        bottom_layout.setSpacing(8)
+        self.skip_tts_check = QCheckBox(t('sound_skip_tts'))
+        self.skip_tts_check.setChecked(bool(data.get('skip_tts', False)))
+        self.skip_tts_check.setCursor(Qt.PointingHandCursor)
+        self.skip_tts_check.toggled.connect(lambda _: self.changed.emit())
+        bottom_layout.addWidget(self.skip_tts_check)
+        bottom_layout.addStretch()
+
+        self.remove_btn = PixelIconButton('trash', f" {t('reward_remove')}", icon_size=16, role='default')
+        self.remove_btn.setCursor(Qt.PointingHandCursor)
+        bottom_layout.addWidget(self.remove_btn)
+        layout.addLayout(bottom_layout, 2, 0, 1, 2)
+
+    def browse_audio(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            t('reward_audio'),
+            self.audio_edit.text(),
+            'Audio files (*.wav *.mp3 *.ogg *.flac *.m4a);;All files (*.*)',
+        )
+        if path:
+            self.audio_edit.setText(path)
+
+    def to_dict(self):
+        return {
+            'phrase': self.phrase_edit.text().strip(),
+            'audio': self.audio_edit.text().strip(),
+            'skip_tts': self.skip_tts_check.isChecked(),
+        }
+
+    def update_texts(self):
+        self.phrase_lbl.setText(t('sound_phrase'))
+        self.phrase_edit.setPlaceholderText(t('sound_phrase_placeholder'))
+        self.audio_lbl.setText(t('reward_audio'))
+        self.audio_edit.setPlaceholderText(t('reward_audio_placeholder'))
+        self.browse_btn.setToolTip(t('reward_audio_browse'))
+        self.preview_btn.setToolTip(t('sound_test_tip'))
+        self.skip_tts_check.setText(t('sound_skip_tts'))
+        self.remove_btn.setText(f" {t('reward_remove')}")
+
+
+class SoundsPanel(QWidget):
+    changed = pyqtSignal()
+    preview_requested = pyqtSignal(str)
+    test_requested = pyqtSignal(str)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setAttribute(Qt.WA_StyledBackground, True)
+        self.setProperty('class', 'PixelCard')
+        self.rows = []
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(14, 14, 14, 14)
+        layout.setSpacing(8)
+
+        hdr_row, self.title = _make_section_header('sounds', t('sounds_title'))
+        layout.addLayout(hdr_row)
+
+        self.desc = QLabel(t('sounds_hint'))
+        self.desc.setWordWrap(True)
+        self.desc.setProperty('class', 'MutedHint')
+        layout.addWidget(self.desc)
+
+        vol_row = QHBoxLayout()
+        vol_row.setSpacing(8)
+        self.vol_lbl = QLabel(t('sound_volume'))
+        vol_row.addWidget(self.vol_lbl)
+
+        self.volume_slider = QSlider(Qt.Horizontal)
+        self.volume_slider.setRange(0, 100)
+        self.volume_slider.setValue(80)
+        vol_row.addWidget(self.volume_slider, 1)
+
+        self.vol_val_lbl = QLabel('80%')
+        self.vol_val_lbl.setObjectName('volValLabel')
+        self.vol_val_lbl.setMinimumWidth(36)
+        self.vol_val_lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.volume_slider.valueChanged.connect(lambda v: self.vol_val_lbl.setText(f'{v}%'))
+        vol_row.addWidget(self.vol_val_lbl)
+        layout.addLayout(vol_row)
+
+        self.add_btn = PixelIconButton('plus', f" {t('sound_add')}", icon_size=16, role='default')
+        self.add_btn.setCursor(Qt.PointingHandCursor)
+        self.add_btn.clicked.connect(lambda: self.add_sound(focus=True))
+        layout.addWidget(self.add_btn)
+
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setFrameShape(QScrollArea.NoFrame)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.scroll.setAttribute(Qt.WA_StyledBackground, True)
+        self.scroll.setProperty('class', 'TransparentPage')
+        self.scroll.viewport().setAttribute(Qt.WA_StyledBackground, True)
+        self.scroll.viewport().setProperty('class', 'TransparentPage')
+
+        self.list_content = QWidget()
+        self.list_content.setAttribute(Qt.WA_StyledBackground, True)
+        self.list_content.setProperty('class', 'TransparentPage')
+        self.list_layout = QVBoxLayout(self.list_content)
+        self.list_layout.setContentsMargins(0, 0, 0, 0)
+        self.list_layout.setSpacing(8)
+
+        self.empty_lbl = QLabel(t('sound_empty_hint'))
+        self.empty_lbl.setWordWrap(True)
+        self.empty_lbl.setAlignment(Qt.AlignCenter)
+        self.empty_lbl.setProperty('class', 'MutedHint')
+        self.empty_lbl.setContentsMargins(12, 24, 12, 24)
+        self.list_layout.addWidget(self.empty_lbl)
+        self.list_layout.addStretch()
+
+        self.scroll.setWidget(self.list_content)
+        layout.addWidget(self.scroll, 1)
+
+        divider = QFrame()
+        divider.setProperty('class', 'PixelDivider')
+        layout.addWidget(divider)
+
+        test_row = QHBoxLayout()
+        test_row.setSpacing(6)
+        self.test_edit = QLineEdit()
+        self.test_edit.setPlaceholderText(t('sound_test_placeholder'))
+        self.test_edit.returnPressed.connect(self._emit_test)
+        test_row.addWidget(self.test_edit, 1)
+
+        self.test_btn = PixelIconButton('speaker', f" {t('sound_test_btn')}", icon_size=16, role='test')
+        self.test_btn.setObjectName('testBtn')
+        self.test_btn.setCursor(Qt.PointingHandCursor)
+        self.test_btn.clicked.connect(self._emit_test)
+        test_row.addWidget(self.test_btn)
+        layout.addLayout(test_row)
+
+        self.test_status = QLabel('')
+        self.test_status.setObjectName('soundTestStatus')
+        self.test_status.setProperty('state', 'muted')
+        self.test_status.setWordWrap(True)
+        self.test_status.setVisible(False)
+        layout.addWidget(self.test_status)
+
+    def _emit_test(self):
+        self.test_requested.emit(self.test_edit.text().strip())
+
+    def set_test_status(self, text: str, state: str = 'muted'):
+        self.test_status.setText(text)
+        self.test_status.setProperty('state', state)
+        self.test_status.setVisible(bool(text))
+        self.test_status.style().unpolish(self.test_status)
+        self.test_status.style().polish(self.test_status)
+
+    def _update_empty_state(self):
+        self.empty_lbl.setVisible(not self.rows)
+
+    def add_sound(self, data=None, focus=False, emit_change=True):
+        row = SoundTriggerRow(data, self.list_content)
+        row.changed.connect(self.changed.emit)
+        row.preview_requested.connect(self.preview_requested.emit)
+        row.remove_btn.clicked.connect(lambda: self.remove_sound(row))
+        self.rows.append(row)
+        self.list_layout.insertWidget(self.list_layout.count() - 1, row)
+        self._update_empty_state()
+        if focus:
+            row.phrase_edit.setFocus()
+            self.scroll.ensureWidgetVisible(row)
+        if emit_change:
+            self.changed.emit()
+        return row
+
+    def remove_sound(self, row):
+        if row in self.rows:
+            self.rows.remove(row)
+            self.list_layout.removeWidget(row)
+            row.deleteLater()
+            self._update_empty_state()
+            self.changed.emit()
+
+    def load_sounds(self, items):
+        for row in self.rows:
+            self.list_layout.removeWidget(row)
+            row.deleteLater()
+        self.rows = []
+        for data in items:
+            self.add_sound(data, focus=False, emit_change=False)
+        self._update_empty_state()
+        self.changed.emit()
+
+    def sound_configs(self):
+        return [row.to_dict() for row in self.rows]
+
+    def update_texts(self):
+        self.title.setText(t('sounds_title'))
+        self.desc.setText(t('sounds_hint'))
+        self.vol_lbl.setText(t('sound_volume'))
+        self.add_btn.setText(f" {t('sound_add')}")
+        self.empty_lbl.setText(t('sound_empty_hint'))
+        self.test_edit.setPlaceholderText(t('sound_test_placeholder'))
+        self.test_btn.setText(f" {t('sound_test_btn')}")
+        for row in self.rows:
+            row.update_texts()
 
 
 class RewardConfigRow(QFrame):

@@ -78,6 +78,37 @@ def filter_blocked_words(text: str, blocked_words) -> str:
     return cleaned
 
 
+def match_phrase_sound(text: str, rules):
+    """Возвращает первое совпавшее правило {phrase, audio, skip_tts} (сначала длинные фразы)."""
+    if not text or not rules:
+        return None
+
+    candidates = []
+    for rule in list(rules):
+        if not isinstance(rule, dict):
+            continue
+        phrase = str(rule.get('phrase', '')).strip()
+        audio = str(rule.get('audio', '')).strip()
+        if phrase and audio:
+            candidates.append({
+                'phrase': phrase,
+                'audio': audio,
+                'skip_tts': bool(rule.get('skip_tts', False)),
+            })
+    if not candidates:
+        return None
+
+    candidates.sort(key=lambda r: len(r['phrase']), reverse=True)
+    for rule in candidates:
+        phrase = rule['phrase']
+        escaped = re.escape(phrase)
+        left = r'(?<!\w)' if re.match(r'\w', phrase[0]) else ''
+        right = r'(?!\w)' if re.match(r'\w', phrase[-1]) else ''
+        if re.search(f'{left}{escaped}{right}', text, re.IGNORECASE):
+            return rule
+    return None
+
+
 def voice_lang_id(v):
     try:
         return int(v.GetAttribute('Language').split(';')[0], 16) & 0x3FF

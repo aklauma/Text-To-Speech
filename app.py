@@ -22,10 +22,14 @@ from PyQt5.QtWidgets import (
 )
 from twitchio.ext import commands
 
-from tts import filter_blocked_words, get_tts_engine, list_voices, list_voices_by_lang
+from tts import (
+    filter_blocked_words, get_tts_engine, list_voices, list_voices_by_lang,
+    match_phrase_sound,
+)
 from ui import (
     AppTitleBar, BlacklistPanel, ControlsPanel, LogPanel, RewardsPanel,
-    SidebarNavigation, TRANSLATIONS, load_stylesheet_with_accent, set_language, t,
+    SidebarNavigation, SoundsPanel, TRANSLATIONS, load_stylesheet_with_accent,
+    set_language, t,
 )
 
 
@@ -579,13 +583,16 @@ class ChannelPointsEventSub(QObject):
 # ===================================================================
 class TwitchBot(commands.Bot):
     def __init__(self, token, channel, loop, on_log, on_text, blacklist,
-                 prefix='!', word_blacklist=None):
+                 prefix='!', word_blacklist=None, phrase_sounds=None,
+                 on_sound=None):
         super().__init__(token=token, prefix='!!!',
                          initial_channels=[channel], loop=loop)
         self.on_log = on_log
         self.on_text = on_text
         self.blacklist = blacklist
         self.word_blacklist = word_blacklist if word_blacklist is not None else set()
+        self.phrase_sounds = phrase_sounds if phrase_sounds is not None else []
+        self.on_sound = on_sound
         self.prefix = normalize_prefix(prefix)
 
     async def event_ready(self):
@@ -598,6 +605,13 @@ class TwitchBot(commands.Bot):
             return
 
         content = message.content
+        matched = match_phrase_sound(content, self.phrase_sounds)
+        if matched:
+            if self.on_sound:
+                self.on_sound(matched['phrase'], matched['audio'], message.author.name)
+            if matched.get('skip_tts'):
+                return
+
         text = None
         tts_prefix = f'{self.prefix}tts '
         ru_tts_prefix = f'{self.prefix}ттс '
@@ -615,16 +629,18 @@ class TwitchBot(commands.Bot):
 
 class BotThread(QThread):
     log = pyqtSignal(str)
+    sound_triggered = pyqtSignal(str, str, str)
     stopped = pyqtSignal()
 
     def __init__(self, token, channel, tts, blacklist, prefix='!',
-                 word_blacklist=None):
+                 word_blacklist=None, phrase_sounds=None):
         super().__init__()
         self.token = token.replace('oauth:', '').strip()
         self.channel = channel.strip().lstrip('#')
         self.tts = tts
         self.blacklist = blacklist
         self.word_blacklist = word_blacklist if word_blacklist is not None else set()
+        self.phrase_sounds = phrase_sounds if phrase_sounds is not None else []
         self.prefix = normalize_prefix(prefix)
         self.loop = None
         self.bot = None
@@ -634,8 +650,9 @@ class BotThread(QThread):
         asyncio.set_event_loop(self.loop)
         try:
             self.bot = TwitchBot(self.token, self.channel, self.loop,
-                             self.log.emit, self.tts.speak, self.blacklist,
-                             self.prefix, self.word_blacklist)
+                                 self.log.emit, self.tts.speak, self.blacklist,
+                                 self.prefix, self.word_blacklist,
+                                 self.phrase_sounds, self.sound_triggered.emit)
             self.loop.run_until_complete(self.bot.start())
         except Exception as e:
             self.log.emit(f'Error: {e}')
@@ -674,6 +691,8 @@ class Window(QMainWindow):
         self.thread = None
         self.blacklist = set()
         self.word_blacklist = set()
+        self.phrase_sounds = []
+        self.sound_players = {}
         self.reward_players = {}
         self._latest_rewards_request = 0
         self.refresh_token = ''
@@ -732,11 +751,13 @@ class Window(QMainWindow):
         self.controls_panel = ControlsPanel(self)
         self.log_panel = LogPanel(self)
         self.blacklist_panel = BlacklistPanel(self)
+        self.sounds_panel = SoundsPanel(self)
         self.rewards_panel = RewardsPanel(self)
 
         self.stacked_widget.addWidget(self.controls_panel)
         self.stacked_widget.addWidget(self.log_panel)
         self.stacked_widget.addWidget(self.blacklist_panel)
+        self.stacked_widget.addWidget(self.sounds_panel)
         self.stacked_widget.addWidget(self.rewards_panel)
 
         content_layout.addWidget(self.stacked_widget, stretch=1)
@@ -760,6 +781,10 @@ class Window(QMainWindow):
         self.controls_panel.cancel_login_btn.clicked.connect(self.cancel_twitch_login)
         self.controls_panel.twitch_logout_btn.clicked.connect(self.logout_twitch)
         self.sidebar.start_btn.clicked.connect(self.toggle_bot)
+        self.sounds_panel.changed.connect(self.sync_phrase_sounds)
+        self.sounds_panel.preview_requested.connect(self.preview_phrase_sound)
+        self.sounds_panel.test_requested.connect(self.test_phrase_sound)
+        self.sounds_panel.volume_slider.valueChanged.connect(self.apply_sound_volume)
         self.rewards_panel.refresh_requested.connect(self.load_channel_rewards)
 
         self.blacklist_panel.add_btn.clicked.connect(self.add_blacklist)
@@ -883,6 +908,7 @@ class Window(QMainWindow):
         self.sidebar.update_texts(is_running)
         self.log_panel.update_texts()
         self.blacklist_panel.update_texts()
+        self.sounds_panel.update_texts()
         self.rewards_panel.update_texts()
 
     def apply_audio(self, *_):
@@ -944,6 +970,82 @@ class Window(QMainWindow):
                     self.play_reward_audio(reward_id, audio_path)
                 self.append_log(t('reward_redeemed_log', title=title, user=user))
                 return
+
+    def sync_phrase_sounds(self):
+        self.phrase_sounds[:] = self.sounds_panel.sound_configs()
+
+    def apply_sound_volume(self, *_):
+        vol = self.sounds_panel.volume_slider.value()
+        for player in self.sound_players.values():
+            player.setVolume(vol)
+
+    def play_sound_file(self, key, audio_path):
+        if not os.path.isfile(audio_path):
+            self.append_log(t('audio_not_found', path=audio_path))
+            return False
+        player = self.sound_players.get(key)
+        if player is None:
+            player = QMediaPlayer(self)
+            player.error.connect(
+                lambda _error, p=player: self._on_sound_playback_error(p)
+            )
+            self.sound_players[key] = player
+        player.stop()
+        player.setVolume(self.sounds_panel.volume_slider.value())
+        player.setMedia(QMediaContent(QUrl.fromLocalFile(audio_path)))
+        player.play()
+        return True
+
+    def _on_sound_playback_error(self, player):
+        msg = t('audio_playback_error', error=player.errorString())
+        self.append_log(msg)
+        self.sounds_panel.set_test_status(msg, 'error')
+
+    def preview_phrase_sound(self, audio_path):
+        audio_path = (audio_path or '').strip()
+        if not audio_path:
+            self.sounds_panel.set_test_status(t('sound_test_no_audio'), 'muted')
+            return
+        if self.play_sound_file('__preview__', audio_path):
+            self.sounds_panel.set_test_status(
+                t('sound_test_playing', file=os.path.basename(audio_path)), 'ok'
+            )
+        else:
+            self.sounds_panel.set_test_status(
+                t('audio_not_found', path=audio_path), 'error'
+            )
+
+    def test_phrase_sound(self, text):
+        text = (text or '').strip()
+        if not text:
+            self.sounds_panel.set_test_status(t('sound_test_empty'), 'muted')
+            self.sounds_panel.test_edit.setFocus()
+            return
+        self.sync_phrase_sounds()
+        matched = match_phrase_sound(text, self.phrase_sounds)
+        if not matched:
+            self.sounds_panel.set_test_status(t('sound_test_no_match'), 'muted')
+            return
+        audio_path = matched['audio']
+        if self.play_sound_file('__test__', audio_path):
+            key = (
+                'sound_test_matched_skip'
+                if matched.get('skip_tts')
+                else 'sound_test_matched'
+            )
+            self.sounds_panel.set_test_status(
+                t(key, phrase=matched['phrase'], file=os.path.basename(audio_path)),
+                'ok',
+            )
+            self.append_log(t('sound_test_log', phrase=matched['phrase'], text=text))
+        else:
+            self.sounds_panel.set_test_status(
+                t('audio_not_found', path=audio_path), 'error'
+            )
+
+    def on_phrase_sound_triggered(self, phrase, audio_path, user):
+        self.play_sound_file(f'phrase:{phrase.lower()}', audio_path)
+        self.append_log(t('sound_triggered_log', phrase=phrase, user=user))
 
     def play_reward_audio(self, reward_id, audio_path):
         if not os.path.isfile(audio_path):
@@ -1026,8 +1128,10 @@ class Window(QMainWindow):
                 self.blacklist,
                 self.controls_panel.prefix_edit.text(),
                 self.word_blacklist,
+                self.phrase_sounds,
             )
             self.thread.log.connect(self.append_log)
+            self.thread.sound_triggered.connect(self.on_phrase_sound_triggered)
             self.thread.stopped.connect(self.on_bot_stopped)
             self.thread.start()
             if self.rewards_panel.rows:
@@ -1193,6 +1297,21 @@ class Window(QMainWindow):
         )
         self.refresh_word_blacklist()
 
+        try:
+            sound_vol = max(0, min(100, int(s.get('sound_volume', 80))))
+        except (TypeError, ValueError):
+            sound_vol = 80
+        self.sounds_panel.volume_slider.setValue(sound_vol)
+        self.sounds_panel.vol_val_lbl.setText(f'{sound_vol}%')
+
+        phrase_sounds = s.get('phrase_sounds', [])
+        if not isinstance(phrase_sounds, list):
+            phrase_sounds = []
+        self.sounds_panel.load_sounds(
+            [item for item in phrase_sounds if isinstance(item, dict)]
+        )
+        self.sync_phrase_sounds()
+
     def save_settings(self):
         remember = self.controls_panel.remember_check.isChecked()
         s = {
@@ -1206,6 +1325,8 @@ class Window(QMainWindow):
             'auth_login': self.auth_login if remember else '',
             'blacklist': sorted(self.blacklist),
             'word_blacklist': sorted(self.word_blacklist),
+            'phrase_sounds': self.sounds_panel.sound_configs(),
+            'sound_volume': self.sounds_panel.volume_slider.value(),
             'language': self.controls_panel.lang_box.currentData() or 'auto',
             'rewards': self.rewards_panel.reward_configs(),
         }
@@ -1218,6 +1339,10 @@ class Window(QMainWindow):
     def closeEvent(self, event):
         self.save_settings()
         self.auth.stop()
+        for player in self.sound_players.values():
+            player.stop()
+        for player in self.reward_players.values():
+            player.stop()
         if self.thread and self.thread.isRunning():
             self.thread.stop()
             self.thread.wait()
