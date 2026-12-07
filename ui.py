@@ -7,7 +7,7 @@ from PyQt5.QtGui import QColor, QIcon, QPainter, QPalette, QPixmap
 from PyQt5.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QFileDialog, QFrame, QGridLayout,
     QHBoxLayout, QLabel, QLineEdit, QListWidget, QPlainTextEdit, QPushButton,
-    QScrollArea, QSlider, QStackedWidget, QVBoxLayout, QWidget,
+    QScrollArea, QSizePolicy, QSlider, QStackedWidget, QVBoxLayout, QWidget,
 )
 
 from tts import default_voice
@@ -211,6 +211,58 @@ QPushButton:disabled {
 #testBtn:hover {
     border: 1px solid @ACCENT@;
     color: #FFFFFF;
+}
+
+#twitchLoginBtn {
+    background-color: #181818;
+    border: 1px solid #333333;
+    color: #FFFFFF;
+    font-weight: bold;
+    font-size: 10px;
+    padding: 7px 14px;
+}
+
+#twitchLoginBtn:hover {
+    background-color: #262626;
+    border: 1px solid #777777;
+    color: #FFFFFF;
+}
+
+#twitchLoginBtn:pressed {
+    background-color: #FFFFFF;
+    border: 1px solid #FFFFFF;
+    color: #000000;
+}
+
+#twitchLoginBtn:disabled {
+    background-color: #101010;
+    border: 1px solid #202020;
+    color: #444444;
+}
+
+#accountBadge {
+    background-color: #0A0A0A;
+    border: 1px solid #262626;
+    color: #FFFFFF;
+    padding: 6px 10px;
+    font-size: 11px;
+    font-weight: bold;
+}
+
+#authPendingBox {
+    background-color: #0A0A0A;
+    border: 1px solid #333333;
+}
+
+#authCodeLabel {
+    color: #FFFFFF;
+    font-size: 10px;
+    font-weight: bold;
+}
+
+#authStatusLabel {
+    color: @ACCENT@;
+    font-size: 10px;
 }
 
 #navToggleBtn {
@@ -636,7 +688,20 @@ TRANSLATIONS = {
         'lang_system': 'SYSTEM',
         'lang_ru': 'РУССКИЙ',
         'lang_en': 'ENGLISH',
-        'oauth_token': 'OAUTH ТОКЕН:',
+        'twitch_account': 'АККАУНТ TWITCH:',
+        'login_twitch': 'ВОЙТИ ЧЕРЕЗ TWITCH',
+        'login_waiting': 'ОЖИДАНИЕ ВХОДА...',
+        'logout_twitch': 'ВЫЙТИ',
+        'manual_token_tip': 'Ввести OAuth токен вручную',
+        'auth_code_hint': 'КОД: {code} — подтвердите вход в браузере',
+        'auth_open_browser': 'ОТКРЫТЬ',
+        'auth_cancel': 'ОТМЕНА',
+        'auth_logged_in_log': 'Выполнен вход в Twitch как {login}',
+        'auth_logged_out_log': 'Выход из аккаунта Twitch',
+        'auth_refreshed_log': 'Токен Twitch автоматически обновлён',
+        'auth_error': 'Ошибка входа Twitch: {error}',
+        'auth_expired': 'Сессия Twitch истекла — войдите заново',
+        'oauth_token': 'OAUTH ТОКЕН (ВРУЧНУЮ):',
         'token_placeholder': 'oauth:xxxxxxxxxxxx',
         'remember_token': 'ЗАПОМНИТЬ ТОКЕН',
         'twitch_channel': 'КАНАЛ TWITCH:',
@@ -653,7 +718,7 @@ TRANSLATIONS = {
         'reward_audio_placeholder': 'выберите звуковой файл',
         'reward_audio_browse': 'Выбрать аудиофайл',
         'reward_remove': 'УДАЛИТЬ',
-        'reward_connected_hint': 'Список пользовательских наград загружается из Twitch.\nНужен токен владельца канала с channel:read:redemptions или channel:manage:redemptions.',
+        'reward_connected_hint': 'Список пользовательских наград загружается из Twitch.\nВойдите через Twitch или укажите токен владельца канала с channel:read:redemptions.',
         'reward_list_loading': 'Загружаю награды канала...',
         'reward_list_loaded': 'Загружено наград: {count}',
         'reward_list_empty': 'На канале нет пользовательских наград.',
@@ -684,7 +749,7 @@ TRANSLATIONS = {
         'connected_as': 'Подключено как {nick}',
         'bot_stopped': 'Бот остановлен',
         'connecting': 'Подключение к Twitch...',
-        'error_credentials': 'Ошибка: введите OAuth токен и имя канала',
+        'error_credentials': 'Ошибка: войдите через Twitch (или введите токен) и укажите канал',
         'added_blacklist': 'Добавлен в чёрный список: {name}',
         'removed_blacklist': 'Удалён из чёрного списка: {name}',
         'added_word_blacklist': 'Слово добавлено в чёрный список: {word}',
@@ -704,7 +769,20 @@ TRANSLATIONS = {
         'lang_system': 'SYSTEM',
         'lang_ru': 'РУССКИЙ',
         'lang_en': 'ENGLISH',
-        'oauth_token': 'OAUTH TOKEN:',
+        'twitch_account': 'TWITCH ACCOUNT:',
+        'login_twitch': 'LOGIN WITH TWITCH',
+        'login_waiting': 'WAITING FOR LOGIN...',
+        'logout_twitch': 'LOGOUT',
+        'manual_token_tip': 'Enter OAuth token manually',
+        'auth_code_hint': 'CODE: {code} — confirm login in your browser',
+        'auth_open_browser': 'OPEN',
+        'auth_cancel': 'CANCEL',
+        'auth_logged_in_log': 'Signed in to Twitch as {login}',
+        'auth_logged_out_log': 'Signed out of Twitch',
+        'auth_refreshed_log': 'Twitch token refreshed automatically',
+        'auth_error': 'Twitch login error: {error}',
+        'auth_expired': 'Twitch session expired — please sign in again',
+        'oauth_token': 'OAUTH TOKEN (MANUAL):',
         'token_placeholder': 'oauth:xxxxxxxxxxxx',
         'remember_token': 'REMEMBER TOKEN',
         'twitch_channel': 'TWITCH CHANNEL:',
@@ -721,7 +799,7 @@ TRANSLATIONS = {
         'reward_audio_placeholder': 'choose an audio file',
         'reward_audio_browse': 'Choose audio file',
         'reward_remove': 'REMOVE',
-        'reward_connected_hint': 'Custom rewards are loaded from Twitch.\nRequires broadcaster token with channel:read:redemptions or channel:manage:redemptions.',
+        'reward_connected_hint': 'Custom rewards are loaded from Twitch.\nSign in with Twitch or use a broadcaster token with channel:read:redemptions.',
         'reward_list_loading': 'Loading channel rewards...',
         'reward_list_loaded': 'Rewards loaded: {count}',
         'reward_list_empty': 'This channel has no custom rewards.',
@@ -752,7 +830,7 @@ TRANSLATIONS = {
         'connected_as': 'Connected as {nick}',
         'bot_stopped': 'Bot stopped',
         'connecting': 'Connecting to Twitch...',
-        'error_credentials': 'Error: Enter OAuth token and Channel name',
+        'error_credentials': 'Error: Sign in with Twitch (or enter token) and channel name',
         'added_blacklist': 'Added to blacklist: {name}',
         'removed_blacklist': 'Removed from blacklist: {name}',
         'added_word_blacklist': 'Added blocked word: {word}',
@@ -1022,6 +1100,7 @@ class SegmentedSwitch(QWidget):
 
     def __init__(self, tabs, parent=None):
         super().__init__(parent)
+        self.setAttribute(Qt.WA_StyledBackground, True)
         self.setProperty('class', 'TransparentPage')
         self.buttons = []
         self.current_index = 0
@@ -1037,12 +1116,13 @@ class SegmentedSwitch(QWidget):
             else:
                 btn = QPushButton(item)
             btn.setProperty('class', 'SegmentBtn')
+            btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
             btn.setCursor(Qt.PointingHandCursor)
             btn.setProperty('active', 'true' if i == 0 else 'false')
             if isinstance(btn, PixelIconButton):
                 btn.refresh_icon()
             btn.clicked.connect(lambda _, idx=i: self.set_index(idx))
-            layout.addWidget(btn)
+            layout.addWidget(btn, 1)
             self.buttons.append(btn)
 
     def set_index(self, index: int):
@@ -1067,6 +1147,13 @@ class SegmentedSwitch(QWidget):
                     btn.setText(f' {text}')
                 else:
                     btn.setText(item)
+                btn.style().unpolish(btn)
+                btn.style().polish(btn)
+                if isinstance(btn, PixelIconButton):
+                    btn.refresh_icon()
+                btn.updateGeometry()
+        if self.layout():
+            self.layout().activate()
 
 
 class ControlsPanel(QWidget):
@@ -1104,16 +1191,92 @@ class ControlsPanel(QWidget):
 
         layout.addSpacing(4)
 
+        self._auth_logged_in = False
+        self._auth_login = ''
+        self._auth_pending_code = ''
+
+        self.account_lbl = QLabel(t('twitch_account'))
+        layout.addWidget(self.account_lbl)
+
+        auth_row = QHBoxLayout()
+        auth_row.setSpacing(6)
+
+        self.twitch_login_btn = PixelIconButton(
+            'twitch', f" {t('login_twitch')}", icon_size=16, role='default'
+        )
+        self.twitch_login_btn.setObjectName('twitchLoginBtn')
+        self.twitch_login_btn.setCursor(Qt.PointingHandCursor)
+        auth_row.addWidget(self.twitch_login_btn, 1)
+
+        self.account_badge = QLabel('')
+        self.account_badge.setObjectName('accountBadge')
+        self.account_badge.setVisible(False)
+        auth_row.addWidget(self.account_badge, 1)
+
+        self.twitch_logout_btn = PixelIconButton(
+            'logout', f" {t('logout_twitch')}", icon_size=16, role='default'
+        )
+        self.twitch_logout_btn.setCursor(Qt.PointingHandCursor)
+        self.twitch_logout_btn.setVisible(False)
+        auth_row.addWidget(self.twitch_logout_btn)
+
+        self.manual_token_btn = PixelIconButton('key', '', icon_size=16, role='default')
+        self.manual_token_btn.setFixedWidth(36)
+        self.manual_token_btn.setToolTip(t('manual_token_tip'))
+        self.manual_token_btn.setCursor(Qt.PointingHandCursor)
+        self.manual_token_btn.clicked.connect(self.toggle_manual_token)
+        auth_row.addWidget(self.manual_token_btn)
+
+        layout.addLayout(auth_row)
+
+        # Баннер ожидания подтверждения кода в браузере (Device Code Flow)
+        self.auth_pending_box = QFrame()
+        self.auth_pending_box.setObjectName('authPendingBox')
+        self.auth_pending_box.setVisible(False)
+        pending_layout = QHBoxLayout(self.auth_pending_box)
+        pending_layout.setContentsMargins(10, 8, 8, 8)
+        pending_layout.setSpacing(6)
+
+        self.auth_code_lbl = QLabel('')
+        self.auth_code_lbl.setObjectName('authCodeLabel')
+        self.auth_code_lbl.setWordWrap(True)
+        self.auth_code_lbl.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        pending_layout.addWidget(self.auth_code_lbl, 1)
+
+        self.open_browser_btn = QPushButton(t('auth_open_browser'))
+        self.open_browser_btn.setCursor(Qt.PointingHandCursor)
+        pending_layout.addWidget(self.open_browser_btn)
+
+        self.cancel_login_btn = QPushButton(t('auth_cancel'))
+        self.cancel_login_btn.setCursor(Qt.PointingHandCursor)
+        pending_layout.addWidget(self.cancel_login_btn)
+        layout.addWidget(self.auth_pending_box)
+
+        self.auth_status_lbl = QLabel('')
+        self.auth_status_lbl.setObjectName('authStatusLabel')
+        self.auth_status_lbl.setWordWrap(True)
+        self.auth_status_lbl.setVisible(False)
+        layout.addWidget(self.auth_status_lbl)
+
+        # Сворачиваемый блок ручного ввода токена (резервный / для обратной совместимости)
+        self.manual_token_box = QWidget()
+        self.manual_token_box.setProperty('class', 'TransparentPage')
+        self.manual_token_box.setVisible(False)
+        manual_layout = QVBoxLayout(self.manual_token_box)
+        manual_layout.setContentsMargins(0, 4, 0, 0)
+        manual_layout.setSpacing(6)
+
         self.token_lbl = QLabel(t('oauth_token'))
-        layout.addWidget(self.token_lbl)
+        manual_layout.addWidget(self.token_lbl)
 
         self.token_edit = QLineEdit()
         self.token_edit.setEchoMode(QLineEdit.Password)
         self.token_edit.setPlaceholderText(t('token_placeholder'))
-        layout.addWidget(self.token_edit)
+        manual_layout.addWidget(self.token_edit)
 
         self.remember_check = QCheckBox(t('remember_token'))
-        layout.addWidget(self.remember_check)
+        manual_layout.addWidget(self.remember_check)
+        layout.addWidget(self.manual_token_box)
 
         layout.addSpacing(4)
 
@@ -1179,6 +1342,47 @@ class ControlsPanel(QWidget):
         footer_layout.addWidget(self.test_btn)
         root_layout.addWidget(test_footer)
 
+    def toggle_manual_token(self):
+        self.manual_token_box.setVisible(not self.manual_token_box.isVisible())
+
+    def set_auth_state(self, logged_in: bool, login: str = '',
+                       pending_code: str = '', status_text: str = ''):
+        self._auth_logged_in = bool(logged_in)
+        self._auth_login = login or ''
+        self._auth_pending_code = pending_code or ''
+
+        is_pending = bool(self._auth_pending_code) and not self._auth_logged_in
+
+        self.twitch_login_btn.setVisible(not self._auth_logged_in)
+        self.twitch_login_btn.setEnabled(not is_pending)
+        self.twitch_login_btn.setText(
+            f" {t('login_waiting')}" if is_pending else f" {t('login_twitch')}"
+        )
+
+        self.account_badge.setVisible(self._auth_logged_in)
+        self.twitch_logout_btn.setVisible(self._auth_logged_in)
+        if self._auth_logged_in:
+            self.account_badge.setText(f'( ● ) {self._auth_login}')
+
+        self.auth_pending_box.setVisible(is_pending)
+        if is_pending:
+            self.auth_code_lbl.setText(t('auth_code_hint', code=self._auth_pending_code))
+
+        if status_text:
+            self.auth_status_lbl.setText(status_text)
+            self.auth_status_lbl.setVisible(True)
+        else:
+            self.auth_status_lbl.clear()
+            self.auth_status_lbl.setVisible(False)
+
+    def set_auth_controls_enabled(self, enabled: bool):
+        is_pending = bool(self._auth_pending_code) and not self._auth_logged_in
+        self.twitch_login_btn.setEnabled(enabled and not is_pending)
+        self.twitch_logout_btn.setEnabled(enabled)
+        self.manual_token_btn.setEnabled(enabled)
+        self.token_edit.setEnabled(enabled)
+        self.remember_check.setEnabled(enabled)
+
     def set_voices(self, by_lang, all_voices, saved=None):
         saved = saved or {}
         for box, lang in ((self.voice_ru_box, 'ru'), (self.voice_en_box, 'en')):
@@ -1202,6 +1406,18 @@ class ControlsPanel(QWidget):
         if idx >= 0:
             self.lang_box.setCurrentIndex(idx)
         self.lang_box.blockSignals(False)
+
+        self.account_lbl.setText(t('twitch_account'))
+        self.twitch_logout_btn.setText(f" {t('logout_twitch')}")
+        self.manual_token_btn.setToolTip(t('manual_token_tip'))
+        self.open_browser_btn.setText(t('auth_open_browser'))
+        self.cancel_login_btn.setText(t('auth_cancel'))
+        is_pending = bool(self._auth_pending_code) and not self._auth_logged_in
+        self.twitch_login_btn.setText(
+            f" {t('login_waiting')}" if is_pending else f" {t('login_twitch')}"
+        )
+        if is_pending:
+            self.auth_code_lbl.setText(t('auth_code_hint', code=self._auth_pending_code))
 
         self.token_lbl.setText(t('oauth_token'))
         self.token_edit.setPlaceholderText(t('token_placeholder'))
@@ -1301,10 +1517,12 @@ class BlacklistPanel(QWidget):
         layout.addWidget(self.mode_switch)
 
         self.pages = QStackedWidget(self)
+        self.pages.setAttribute(Qt.WA_StyledBackground, True)
         self.pages.setProperty('class', 'TransparentPage')
 
         # --- Вкладка 0: Пользователи ---
         users_page = QWidget()
+        users_page.setAttribute(Qt.WA_StyledBackground, True)
         users_page.setProperty('class', 'TransparentPage')
         users_layout = QVBoxLayout(users_page)
         users_layout.setContentsMargins(0, 2, 0, 0)
@@ -1320,7 +1538,7 @@ class BlacklistPanel(QWidget):
 
         self.user_edit = QLineEdit()
         self.user_edit.setPlaceholderText(t('username_placeholder'))
-        add_layout.addWidget(self.user_edit)
+        add_layout.addWidget(self.user_edit, 1)
 
         self.add_btn = PixelIconButton('plus', f" {t('add_user')}", icon_size=16, role='default')
         self.add_btn.setCursor(Qt.PointingHandCursor)
@@ -1339,6 +1557,7 @@ class BlacklistPanel(QWidget):
 
         # --- Вкладка 1: Слова ---
         words_page = QWidget()
+        words_page.setAttribute(Qt.WA_StyledBackground, True)
         words_page.setProperty('class', 'TransparentPage')
         words_layout = QVBoxLayout(words_page)
         words_layout.setContentsMargins(0, 2, 0, 0)
@@ -1354,7 +1573,7 @@ class BlacklistPanel(QWidget):
 
         self.word_edit = QLineEdit()
         self.word_edit.setPlaceholderText(t('word_placeholder'))
-        add_word_layout.addWidget(self.word_edit)
+        add_word_layout.addWidget(self.word_edit, 1)
 
         self.add_word_btn = PixelIconButton('plus', f" {t('add_user')}", icon_size=16, role='default')
         self.add_word_btn.setCursor(Qt.PointingHandCursor)
@@ -1389,6 +1608,8 @@ class BlacklistPanel(QWidget):
         self.word_edit.setPlaceholderText(t('word_placeholder'))
         self.add_word_btn.setText(f" {t('add_user')}")
         self.remove_word_btn.setText(f" {t('remove_selected')}")
+        self.pages.updateGeometry()
+        self.updateGeometry()
 
 
 class RewardConfigRow(QFrame):

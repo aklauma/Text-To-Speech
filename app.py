@@ -3,6 +3,8 @@ import json
 import os
 import sys
 import threading
+import time
+import webbrowser
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
@@ -38,11 +40,261 @@ else:
     APP_DIR = os.path.dirname(os.path.abspath(__file__))
 
 SETTINGS_PATH = os.path.join(APP_DIR, 'settings.json')
+TWITCH_CLIENT_ID = 'xeo0fzl6x9zahy0cvbkeemqlrlw1yj'
+TWITCH_OAUTH_SCOPES = 'chat:read channel:read:redemptions'
 
 
 def normalize_prefix(prefix):
     prefix = (prefix or '!').strip()
     return prefix if prefix else '!'
+
+
+class TwitchAuthManager(QObject):
+    """Авторизация Twitch через OAuth 2.0 Device Code Flow с автообновлением токена."""
+    device_code_ready = pyqtSignal(str, str)
+    auth_succeeded = pyqtSignal(str, str, str, int)
+    token_ready = pyqtSignal(str, str, str, int, bool)
+    auth_failed = pyqtSignal(str)
+    session_expired = pyqtSignal()
+
+    def __init__(self, client_id=TWITCH_CLIENT_ID, parent=None):
+        super().__init__(parent)
+        self.client_id = client_id
+        self._flow_id = 0
+        self._refresh_token = ''
+        self.verification_uri = ''
+        self._refresh_timer = QTimer(self)
+        self._refresh_timer.setSingleShot(True)
+        self._refresh_timer.timeout.connect(self._on_refresh_timer)
+
+    def _form_post(self, url, params):
+        data = urlencode(params).encode('utf-8')
+        req = Request(
+            url,
+            data=data,
+            headers={'Content-Type': 'application/x-www-form-urlencoded'},
+            method='POST',
+        )
+        try:
+            with urlopen(req, timeout=15) as resp:
+                raw = resp.read().decode('utf-8')
+                return resp.status, (json.loads(raw) if raw else {})
+        except HTTPError as e:
+            raw = e.read().decode('utf-8', errors='replace')
+            try:
+                body = json.loads(raw) if raw else {}
+            except Exception:
+                body = {'message': raw}
+            return e.code, body
+        except URLError as e:
+            raise RuntimeError(f'Twitch OAuth connection failed: {e.reason}') from e
+
+    def _validate_token(self, access_token):
+        token = (access_token or '').replace('oauth:', '').strip()
+        req = Request(
+            'https://id.twitch.tv/oauth2/validate',
+            headers={'Authorization': f'OAuth {token}'},
+            method='GET',
+        )
+        try:
+            with urlopen(req, timeout=15) as resp:
+                raw = resp.read().decode('utf-8')
+                return resp.status, (json.loads(raw) if raw else {})
+        except HTTPError as e:
+            raw = e.read().decode('utf-8', errors='replace')
+            try:
+                body = json.loads(raw) if raw else {}
+            except Exception:
+                body = {'message': raw}
+            return e.code, body
+        except URLError as e:
+            raise RuntimeError(f'Twitch OAuth validation failed: {e.reason}') from e
+
+    def start_device_login(self):
+        self._flow_id += 1
+        flow_id = self._flow_id
+        self.verification_uri = ''
+        threading.Thread(
+            target=self._device_login_worker,
+            args=(flow_id,),
+            daemon=True,
+        ).start()
+
+    def _sleep_interruptible(self, seconds, flow_id):
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            if flow_id != self._flow_id:
+                return False
+            time.sleep(min(0.25, max(0.0, end - time.monotonic())))
+        return flow_id == self._flow_id
+
+    def _device_login_worker(self, flow_id):
+        try:
+            status, body = self._form_post(
+                'https://id.twitch.tv/oauth2/device',
+                {
+                    'client_id': self.client_id,
+                    'scopes': TWITCH_OAUTH_SCOPES,
+                },
+            )
+            if flow_id != self._flow_id:
+                return
+            if status != 200 or not body.get('device_code'):
+                msg = body.get('message') or f'HTTP {status}'
+                self.auth_failed.emit(str(msg))
+                return
+
+            device_code = str(body['device_code'])
+            user_code = str(body.get('user_code', ''))
+            verification_uri = str(body.get('verification_uri', 'https://www.twitch.tv/activate'))
+            interval = max(5, int(body.get('interval', 5)))
+            expires_in = int(body.get('expires_in', 1800))
+
+            self.verification_uri = verification_uri
+            self.device_code_ready.emit(user_code, verification_uri)
+
+            deadline = time.monotonic() + expires_in
+            while time.monotonic() < deadline:
+                if not self._sleep_interruptible(interval, flow_id):
+                    return
+
+                t_status, t_body = self._form_post(
+                    'https://id.twitch.tv/oauth2/token',
+                    {
+                        'client_id': self.client_id,
+                        'scopes': TWITCH_OAUTH_SCOPES,
+                        'device_code': device_code,
+                        'grant_type': 'urn:ietf:params:oauth:grant-type:device_code',
+                    },
+                )
+                if flow_id != self._flow_id:
+                    return
+
+                if t_status == 200 and t_body.get('access_token'):
+                    access_token = str(t_body['access_token'])
+                    refresh_token = str(t_body.get('refresh_token', ''))
+                    tok_expires = int(t_body.get('expires_in', 0))
+                    v_status, v_body = self._validate_token(access_token)
+                    login = str(v_body.get('login', '')) if v_status == 200 else ''
+                    if flow_id == self._flow_id:
+                        self.verification_uri = ''
+                        self.auth_succeeded.emit(
+                            access_token, refresh_token, login, tok_expires
+                        )
+                    return
+
+                err = str(t_body.get('message', '')).lower()
+                if t_status == 400 and err == 'authorization_pending':
+                    continue
+                if t_status == 400 and err == 'slow_down':
+                    interval += 5
+                    continue
+
+                self.verification_uri = ''
+                self.auth_failed.emit(str(t_body.get('message') or f'HTTP {t_status}'))
+                return
+
+            if flow_id == self._flow_id:
+                self.verification_uri = ''
+                self.auth_failed.emit('Authorization timed out')
+        except Exception as e:
+            if flow_id == self._flow_id:
+                self.verification_uri = ''
+                self.auth_failed.emit(str(e))
+
+    def validate_or_refresh(self, access_token, refresh_token=''):
+        self._refresh_token = (refresh_token or '').strip()
+        flow_id = self._flow_id
+        threading.Thread(
+            target=self._validate_or_refresh_worker,
+            args=(flow_id, (access_token or '').replace('oauth:', '').strip(), self._refresh_token),
+            daemon=True,
+        ).start()
+
+    def _validate_or_refresh_worker(self, flow_id, access_token, refresh_token):
+        try:
+            if access_token:
+                status, body = self._validate_token(access_token)
+                if flow_id != self._flow_id:
+                    return
+                if status == 200:
+                    expires_in = int(body.get('expires_in', 0))
+                    login = str(body.get('login', ''))
+                    if not refresh_token or expires_in > 300:
+                        self.token_ready.emit(
+                            access_token, refresh_token, login, expires_in, False
+                        )
+                        return
+
+            if refresh_token:
+                r_status, r_body = self._form_post(
+                    'https://id.twitch.tv/oauth2/token',
+                    {
+                        'client_id': self.client_id,
+                        'grant_type': 'refresh_token',
+                        'refresh_token': refresh_token,
+                    },
+                )
+                if flow_id != self._flow_id:
+                    return
+                if r_status == 200 and r_body.get('access_token'):
+                    new_access = str(r_body['access_token'])
+                    new_refresh = str(r_body.get('refresh_token', refresh_token))
+                    new_expires = int(r_body.get('expires_in', 0))
+                    v_status, v_body = self._validate_token(new_access)
+                    login = str(v_body.get('login', '')) if v_status == 200 else ''
+                    if flow_id == self._flow_id:
+                        self.token_ready.emit(
+                            new_access, new_refresh, login, new_expires, True
+                        )
+                    return
+
+            if flow_id == self._flow_id:
+                self.session_expired.emit()
+        except Exception as e:
+            if flow_id == self._flow_id:
+                self.auth_failed.emit(str(e))
+
+    def schedule_refresh(self, refresh_token, expires_in):
+        self._refresh_token = (refresh_token or '').strip()
+        self._refresh_timer.stop()
+        if self._refresh_token and expires_in > 0:
+            delay_sec = max(60, min(expires_in - 300, 3600 * 12))
+            self._refresh_timer.start(int(delay_sec * 1000))
+
+    def _on_refresh_timer(self):
+        if self._refresh_token:
+            self.validate_or_refresh('', self._refresh_token)
+
+    def revoke_token(self, access_token):
+        self.stop()
+        token = (access_token or '').replace('oauth:', '').strip()
+        if not token:
+            return
+        threading.Thread(
+            target=self._revoke_worker,
+            args=(token,),
+            daemon=True,
+        ).start()
+
+    def _revoke_worker(self, token):
+        try:
+            self._form_post(
+                'https://id.twitch.tv/oauth2/revoke',
+                {'client_id': self.client_id, 'token': token},
+            )
+        except Exception:
+            pass
+
+    def cancel_login(self):
+        self._flow_id += 1
+        self.verification_uri = ''
+
+    def stop(self):
+        self._flow_id += 1
+        self._refresh_token = ''
+        self.verification_uri = ''
+        self._refresh_timer.stop()
 
 
 class ChannelPointsEventSub(QObject):
@@ -424,8 +676,18 @@ class Window(QMainWindow):
         self.word_blacklist = set()
         self.reward_players = {}
         self._latest_rewards_request = 0
+        self.refresh_token = ''
+        self.auth_login = ''
+        self._rewards_loaded_once = False
 
         self._setup_ui()
+        self.auth = TwitchAuthManager(parent=self)
+        self.auth.device_code_ready.connect(self.on_device_code_ready)
+        self.auth.auth_succeeded.connect(self.on_auth_succeeded)
+        self.auth.token_ready.connect(self.on_token_ready)
+        self.auth.auth_failed.connect(self.on_auth_failed)
+        self.auth.session_expired.connect(self.on_session_expired)
+
         self.eventsub = ChannelPointsEventSub(self)
         self.eventsub.log.connect(self.append_log)
         self.eventsub.redemption.connect(self.on_reward_redemption)
@@ -435,9 +697,10 @@ class Window(QMainWindow):
         self.load_settings()
         self.apply_audio()
         self._connect_signals()
-        if (self.controls_panel.token_edit.text().strip()
-                and self.controls_panel.channel_edit.text().strip()):
-            self.load_channel_rewards()
+
+        saved_token = self.controls_panel.token_edit.text().strip()
+        if saved_token or self.refresh_token:
+            self.auth.validate_or_refresh(saved_token, self.refresh_token)
 
         self.setMouseTracking(True)
         self.central_widget.setMouseTracking(True)
@@ -492,6 +755,10 @@ class Window(QMainWindow):
         self.controls_panel.voice_en_box.currentTextChanged.connect(self.apply_audio)
         self.controls_panel.volume_slider.valueChanged.connect(self.apply_audio)
         self.controls_panel.test_btn.clicked.connect(self.test_speech)
+        self.controls_panel.twitch_login_btn.clicked.connect(self.start_twitch_login)
+        self.controls_panel.open_browser_btn.clicked.connect(self.open_auth_browser)
+        self.controls_panel.cancel_login_btn.clicked.connect(self.cancel_twitch_login)
+        self.controls_panel.twitch_logout_btn.clicked.connect(self.logout_twitch)
         self.sidebar.start_btn.clicked.connect(self.toggle_bot)
         self.rewards_panel.refresh_requested.connect(self.load_channel_rewards)
 
@@ -766,11 +1033,96 @@ class Window(QMainWindow):
             if self.rewards_panel.rows:
                 self.ensure_eventsub_for_rewards()
 
+    def start_twitch_login(self):
+        self.controls_panel.set_auth_state(False, pending_code='...')
+        self.auth.start_device_login()
+
+    def open_auth_browser(self):
+        if self.auth.verification_uri:
+            webbrowser.open(self.auth.verification_uri)
+
+    def cancel_twitch_login(self):
+        self.auth.cancel_login()
+        self.controls_panel.set_auth_state(
+            bool(self.auth_login and self.controls_panel.token_edit.text().strip()),
+            login=self.auth_login,
+        )
+
+    def logout_twitch(self):
+        old_token = self.controls_panel.token_edit.text().strip()
+        self.eventsub.stop()
+        self.auth.revoke_token(old_token)
+        self.refresh_token = ''
+        self.auth_login = ''
+        self._rewards_loaded_once = False
+        self.controls_panel.token_edit.clear()
+        self.controls_panel.remember_check.setChecked(False)
+        self.controls_panel.set_auth_state(False)
+        self.save_settings()
+        self.append_log(t('auth_logged_out_log'))
+
+    def on_device_code_ready(self, user_code, verification_uri):
+        self.controls_panel.set_auth_state(False, pending_code=user_code)
+        webbrowser.open(verification_uri)
+
+    def on_auth_succeeded(self, access_token, refresh_token, login, expires_in):
+        prev_login = self.auth_login
+        self.refresh_token = refresh_token
+        self.auth_login = login
+        self.controls_panel.token_edit.setText(access_token)
+        self.controls_panel.remember_check.setChecked(True)
+        current_channel = self.controls_panel.channel_edit.text().strip()
+        if login and (not current_channel or current_channel.lower() == prev_login.lower()):
+            self.controls_panel.channel_edit.setText(login)
+        self.controls_panel.set_auth_state(True, login=login or current_channel)
+        self.auth.schedule_refresh(refresh_token, expires_in)
+        self.save_settings()
+        self.append_log(t('auth_logged_in_log', login=login or current_channel))
+        if self.controls_panel.channel_edit.text().strip():
+            self._rewards_loaded_once = True
+            self.load_channel_rewards()
+
+    def on_token_ready(self, access_token, refresh_token, login, expires_in, was_refreshed):
+        self.refresh_token = refresh_token
+        if login:
+            self.auth_login = login
+        self.controls_panel.token_edit.setText(access_token)
+        if not self.controls_panel.channel_edit.text().strip() and login:
+            self.controls_panel.channel_edit.setText(login)
+        display_login = self.auth_login or self.controls_panel.channel_edit.text().strip()
+        if display_login:
+            self.controls_panel.set_auth_state(True, login=display_login)
+        self.auth.schedule_refresh(refresh_token, expires_in)
+        if was_refreshed:
+            self.eventsub.token = access_token
+            self.save_settings()
+            self.append_log(t('auth_refreshed_log'))
+        if (not self._rewards_loaded_once
+                and self.controls_panel.channel_edit.text().strip()):
+            self._rewards_loaded_once = True
+            self.load_channel_rewards()
+
+    def on_auth_failed(self, error):
+        is_logged = bool(self.auth_login and self.controls_panel.token_edit.text().strip())
+        self.controls_panel.set_auth_state(
+            is_logged,
+            login=self.auth_login,
+            status_text=t('auth_error', error=error),
+        )
+        self.append_log(t('auth_error', error=error))
+
+    def on_session_expired(self):
+        self.refresh_token = ''
+        self.auth_login = ''
+        self.controls_panel.token_edit.clear()
+        self.controls_panel.set_auth_state(False, status_text=t('auth_expired'))
+        self.save_settings()
+        self.append_log(t('auth_expired'))
+
     def _set_ui_running_state(self, is_running):
         self.title_bar.set_status(is_running)
-        self.controls_panel.token_edit.setEnabled(not is_running)
+        self.controls_panel.set_auth_controls_enabled(not is_running)
         self.controls_panel.channel_edit.setEnabled(not is_running)
-        self.controls_panel.remember_check.setEnabled(not is_running)
         self.controls_panel.prefix_edit.setEnabled(not is_running)
         self.sidebar.start_btn.setEnabled(True)
         self.sidebar.update_running_state(is_running)
@@ -802,8 +1154,12 @@ class Window(QMainWindow):
         self.controls_panel.channel_edit.setText(s.get('channel', ''))
         self.controls_panel.prefix_edit.setText(s.get('prefix', '!'))
         token = s.get('token', '')
+        self.refresh_token = str(s.get('refresh_token', '') or '')
+        self.auth_login = str(s.get('auth_login', '') or '')
         self.controls_panel.token_edit.setText(token)
-        self.controls_panel.remember_check.setChecked(bool(token))
+        self.controls_panel.remember_check.setChecked(bool(token or self.refresh_token))
+        if token and self.auth_login:
+            self.controls_panel.set_auth_state(True, login=self.auth_login)
         rewards = s.get('rewards', [])
         if not isinstance(rewards, list):
             rewards = []
@@ -837,15 +1193,17 @@ class Window(QMainWindow):
         )
         self.refresh_word_blacklist()
 
-    def closeEvent(self, event):
+    def save_settings(self):
+        remember = self.controls_panel.remember_check.isChecked()
         s = {
             'channel': self.controls_panel.channel_edit.text(),
             'prefix': normalize_prefix(self.controls_panel.prefix_edit.text()),
             'voice_ru': self.controls_panel.voice_ru_box.currentText(),
             'voice_en': self.controls_panel.voice_en_box.currentText(),
             'volume': self.controls_panel.volume_slider.value(),
-            'token': (self.controls_panel.token_edit.text()
-                      if self.controls_panel.remember_check.isChecked() else ''),
+            'token': self.controls_panel.token_edit.text() if remember else '',
+            'refresh_token': self.refresh_token if remember else '',
+            'auth_login': self.auth_login if remember else '',
             'blacklist': sorted(self.blacklist),
             'word_blacklist': sorted(self.word_blacklist),
             'language': self.controls_panel.lang_box.currentData() or 'auto',
@@ -857,6 +1215,9 @@ class Window(QMainWindow):
         except Exception as e:
             print(f'Error saving settings: {e}')
 
+    def closeEvent(self, event):
+        self.save_settings()
+        self.auth.stop()
         if self.thread and self.thread.isRunning():
             self.thread.stop()
             self.thread.wait()
